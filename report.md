@@ -1,6 +1,6 @@
 # Звіт. Лабораторна робота 1
 
-Репозиторій: ____ , гілка `lab-01`.
+Репозиторій: https://github.com/HYYXC4/laboratorna1 , гілка `lab-01`.
 
 ## Умови досліду
 Повний запис: [measurements/env.txt](measurements/env.txt)
