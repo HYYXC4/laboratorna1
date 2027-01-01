@@ -1,0 +1,10 @@
+﻿health=1.665607s  x-process-time: 1470.0
+health=3.500056s  x-process-time: 1443.0
+health=2.143114s  x-process-time: 440.0
+health=1.827096s  x-process-time: 1223.8
+health=3.277177s  x-process-time: 1866.5
+health=2.077974s  x-process-time: 1832.6
+health=3.727620s  x-process-time: 1833.8
+health=2.718714s  x-process-time: 812.1
+health=2.981881s  x-process-time: 201.4
+health=0.007692s  x-process-time: 201.7

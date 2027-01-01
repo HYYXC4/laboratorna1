@@ -1,0 +1,6 @@
+﻿cores: 4
+os: Майкрософт Windows 10 Домашняя
+python: Python 3.12.16
+hey: official build from README
+uvicorn workers: 4
+background: browser closed

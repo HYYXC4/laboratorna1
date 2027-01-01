@@ -1,0 +1,6 @@
+﻿health=1.273871s  x-cpu-share: 1.02  x-process-time: 4672.1
+health=0.978974s  x-cpu-share: 1.00  x-process-time: 2044.9
+health=0.890441s  x-cpu-share: 1.02  x-process-time: 610.8
+health=1.253863s  x-cpu-share: 0.95  x-process-time: 2024.8
+health=1.249273s  x-cpu-share: 1.08  x-process-time: 625.1
+health=0.883944s  x-cpu-share: 1.02  x-process-time: 406.2
