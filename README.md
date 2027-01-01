@@ -1,12 +1,10 @@
-# lab01: Склад автозапчастин
+# Склад автозапчастин
 
-Предметна область: склад автозапчастин. Сутності:
+Сутності:
 
-- **Part** (деталь): id, sku, name, quantity, price
-- **Mechanic** (механік): id, full_name, phone, specialization
-- **PartIssue** (видача деталі в ремонт): id, part_id, mechanic_id, quantity, issued_at, returned_at
-
-Зв'язки: одна деталь і один механік можуть мати багато видач; кожна видача пов'язує одну деталь з одним механіком.
+- **Part** (деталь): id, sku, name, price, quantity, min_stock, max_stock
+- **Supplier** (постачальник): id, name, phone
+- **Delivery** (постачання): id, part_id, supplier_id, quantity, unit_price, ordered_on, delivered_on
 
 ## Встановлення
 
@@ -14,4 +12,6 @@
 
 ## Запуск
 
-    uv run uvicorn app.main:app --port 8000
+    uv run --env-file .env.example uvicorn app.main:app --port 8000
+
+Документація: http://127.0.0.1:8000/docs. Заголовок `X-User`: `valera` (комірник) або `admin`.
