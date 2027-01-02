@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-parts-warehouse"
+version = "1.0.0"
+description = "Лабораторна робота 4. Моделі даних, міграції Alembic і межі транзакції (склад автозапчастин)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
