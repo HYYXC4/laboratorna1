@@ -24,7 +24,8 @@ from decimal import Decimal
 from sqlalchemy import func, select
 
 from app.db import session_scope
-from app.models import Part, PartIssue, Workshop, PART_CONDITIONS
+from app.models import PART_CONDITIONS, Account, Part, PartIssue, RevokedToken, Workshop
+from app.security import hash_password
 
 _CATEGORIES = [
     ("brakes", "Гальмівна колодка"),
@@ -71,10 +72,34 @@ def seed(*, parts_count: int, workshops_count: int, issues_count: int, reset: bo
             print(f"База вже наповнена ({existing} деталей). Для перезапису: --reset")
             return
         if reset:
+            session.query(RevokedToken).delete()
             session.query(PartIssue).delete()
             session.query(Part).delete()
             session.query(Workshop).delete()
+            session.query(Account).delete()
             session.flush()
+
+        # Демо-акаунти лабораторної 5 (лише для локальної бази; не для продакшну).
+        account_specs = [
+            ("admin@example.com", "admin12345", "admin", "Адміністратор складу"),
+            ("storekeeper@example.com", "store12345", "employee", "Комірник Іван"),
+            ("customer@example.com", "user12345", "user", "Замовник Олена"),
+        ] + [
+            (f"customer{i}@example.com", "user12345", "user", f"Замовник №{i}")
+            for i in range(2, 11)
+        ]
+        accounts = [
+            Account(
+                email=email,
+                password_hash=hash_password(password),
+                role=role,
+                full_name=full_name,
+            )
+            for email, password, role, full_name in account_specs
+        ]
+        session.add_all(accounts)
+        session.flush()
+        customers = [a for a in accounts if a.role == "user"]
 
         workshops = [
             Workshop(
@@ -127,6 +152,7 @@ def seed(*, parts_count: int, workshops_count: int, issues_count: int, reset: bo
                 PartIssue(
                     part_id=part.id,
                     workshop_id=workshop.id,
+                    owner_id=rng.choice(customers).id,
                     quantity=quantity,
                     issued_at=issued_at,
                     returned_at=issued_at + timedelta(days=rng.randint(1, 30)) if is_returned else None,
@@ -142,7 +168,9 @@ def seed(*, parts_count: int, workshops_count: int, issues_count: int, reset: bo
     total = parts_count + workshops_count + issues_count
     print(
         f"Готово: {parts_count} деталей + {workshops_count} цехів + "
-        f"{issues_count} видач = {total} рядків."
+        f"{issues_count} видач = {total} рядків (плюс демо-акаунти лабораторної 5: "
+        "admin@example.com / admin12345, storekeeper@example.com / store12345, "
+        "customer@example.com / user12345)."
     )
 
 

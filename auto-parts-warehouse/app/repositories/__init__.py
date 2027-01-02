@@ -4,8 +4,9 @@
 репозиторії лише виконують запити та ``flush`` у межах поточної транзакції.
 """
 
+from app.repositories.accounts import AccountRepository
 from app.repositories.issues import IssueRepository
 from app.repositories.parts import PartRepository
 from app.repositories.workshops import WorkshopRepository
 
-__all__ = ["IssueRepository", "PartRepository", "WorkshopRepository"]
+__all__ = ["AccountRepository", "IssueRepository", "PartRepository", "WorkshopRepository"]

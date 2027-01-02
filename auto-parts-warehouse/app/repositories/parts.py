@@ -27,6 +27,10 @@ class PartRepository:
         self._session.flush()  # перевірка UNIQUE/CHECK відбудеться тут, не на коміті
         return part
 
+    def delete(self, part: Part) -> None:
+        self._session.delete(part)
+        self._session.flush()
+
     def list(
         self,
         *,

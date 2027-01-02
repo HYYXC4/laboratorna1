@@ -1,6 +1,6 @@
 """Моделі даних складу автозапчастин (SQLAlchemy 2.0).
 
-Три сутності предметної області:
+Сутності предметної області (лабораторна 4):
 
 ``Part``       — каталожна позиція (деталь) з числовим лічильником доступних
                  одиниць ``quantity_available``;
@@ -8,16 +8,24 @@
 ``PartIssue``  — подія видачі: дата видачі ``issued_at`` та необов'язкова
                  дата завершення (повернення) ``returned_at``.
 
-Правила з базової умови, реалізовані тут:
+Лабораторна 5 додає:
+
+``Account``       — акаунт користувача: email, хеш пароля, роль
+                    (``user`` — замовник, ``employee`` — комірник,
+                    ``admin`` — адміністратор);
+``RevokedToken``  — відкликані JWT (logout і ротація refresh-токенів);
+``PartIssue.owner_id`` — власник заявки (акаунт-замовник, який її створив):
+                    замовник бачить лише свої видачі, комірник і
+                    адміністратор — усі.
+
+Правила з базової умови лабораторної 4, збережені без змін:
 
 * усі обмеження (UNIQUE / CHECK / FOREIGN KEY) мають імена ``uq_*`` / ``ck_*``
   / ``fk_*`` — їх видно і в БД, і в міграціях;
 * рівно один складений індекс — ``ix_part_issues_part_id_issued_at``
-  на ``part_issues(part_id, issued_at)``: прискорює типові запити
-  «історія видач деталі за період» / «останні видачі деталі»;
-* рівно одна колонка JSONB — ``parts.attributes`` для довільних налаштувань
-  (вага, OEM-кросси, постачальник…); жоден фільтр API не звертається до
-  ключів цієї колонки — усі фільтри відповідають окремим колонкам.
+  на ``part_issues(part_id, issued_at)``;
+* рівно одна колонка JSONB — ``parts.attributes``; жоден фільтр API не
+  звертається до ключів цієї колонки.
 """
 
 from __future__ import annotations
@@ -38,6 +46,12 @@ JSONBType = sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "pos
 #: як обов'язкова (NOT NULL) — див. alembic/versions/0002_*.
 PART_CONDITIONS = ("new", "used", "refurbished")
 
+#: Ролі акаунтів (лабораторна 5): замовник / комірник / адміністратор.
+ROLE_USER = "user"
+ROLE_EMPLOYEE = "employee"
+ROLE_ADMIN = "admin"
+ACCOUNT_ROLES = (ROLE_USER, ROLE_EMPLOYEE, ROLE_ADMIN)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -45,6 +59,63 @@ def _utcnow() -> datetime:
 
 class Base(DeclarativeBase):
     pass
+
+
+class Account(Base):
+    """Акаунт користувача API: хеш пароля і роль (без відкритого пароля)."""
+
+    __tablename__ = "accounts"
+    __table_args__ = (
+        sa.UniqueConstraint("email", name="uq_accounts_email"),
+        sa.CheckConstraint(
+            "role IN ('user', 'employee', 'admin')",
+            name="ck_accounts_role_valid",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(sa.String(320), nullable=False)
+    full_name: Mapped[str | None] = mapped_column(sa.String(255), nullable=True)
+    password_hash: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    role: Mapped[str] = mapped_column(
+        sa.String(20), nullable=False, default=ROLE_USER, server_default=ROLE_USER
+    )
+    is_active: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=True, server_default=sa.true()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, default=_utcnow, server_default=sa.func.now()
+    )
+
+    requests: Mapped[list[PartIssue]] = relationship(back_populates="owner")
+    revoked_tokens: Mapped[list[RevokedToken]] = relationship(back_populates="user")
+
+
+class RevokedToken(Base):
+    """Відкликаний JWT (за ``jti``): logout або ротація refresh-токена."""
+
+    __tablename__ = "revoked_tokens"
+    __table_args__ = (
+        sa.UniqueConstraint("jti", name="uq_revoked_tokens_jti"),
+        sa.ForeignKeyConstraint(
+            ["user_id"], ["accounts.id"], name="fk_revoked_tokens_user_id", ondelete="CASCADE"
+        ),
+        sa.CheckConstraint(
+            "token_type IN ('access', 'refresh')",
+            name="ck_revoked_tokens_type_valid",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    jti: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    token_type: Mapped[str] = mapped_column(sa.String(20), nullable=False)
+    user_id: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, default=_utcnow, server_default=sa.func.now()
+    )
+
+    user: Mapped[Account] = relationship(back_populates="revoked_tokens")
 
 
 class Part(Base):
@@ -123,7 +194,14 @@ class Workshop(Base):
 
 
 class PartIssue(Base):
-    """Подія видачі деталі цеху; ``returned_at IS NULL`` — ще не повернуто."""
+    """Подія видачі деталі цеху; ``returned_at IS NULL`` — ще не повернуто.
+
+    ``owner_id`` (лабораторна 5) — акаунт-замовник, який створив заявку:
+    API-фільтри для ролі ``user`` накладають умову ``owner_id = :current_user``
+    безпосередньо в SQL-запит. Для історичних рядків, створених до міграції
+    0003, колонка лишається ``NULL`` — такі видачі бачить лише персонал
+    (комірник і адміністратор); усі нові, створені через API, мають власника.
+    """
 
     __tablename__ = "part_issues"
     __table_args__ = (
@@ -134,6 +212,12 @@ class PartIssue(Base):
             ["workshop_id"],
             ["workshops.id"],
             name="fk_part_issues_workshop_id",
+            ondelete="RESTRICT",
+        ),
+        sa.ForeignKeyConstraint(
+            ["owner_id"],
+            ["accounts.id"],
+            name="fk_part_issues_owner_id",
             ondelete="RESTRICT",
         ),
         sa.CheckConstraint("quantity > 0", name="ck_part_issues_quantity_positive"),
@@ -148,6 +232,7 @@ class PartIssue(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     part_id: Mapped[int] = mapped_column(sa.Integer, nullable=False)
     workshop_id: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    owner_id: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     quantity: Mapped[int] = mapped_column(sa.Integer, nullable=False)
     issued_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, default=_utcnow, server_default=sa.func.now()
@@ -158,6 +243,7 @@ class PartIssue(Base):
 
     part: Mapped[Part] = relationship(back_populates="issues")
     workshop: Mapped[Workshop] = relationship(back_populates="issues")
+    owner: Mapped[Account | None] = relationship(back_populates="requests")
 
     @property
     def is_open(self) -> bool:

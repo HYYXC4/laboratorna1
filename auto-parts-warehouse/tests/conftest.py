@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import get_db
 from app.main import app
-from app.models import Base
+from app.models import Account, Base
+from app.security import hash_password
 
 
 @pytest.fixture()
@@ -63,3 +64,73 @@ def client(SessionFactory) -> Iterator[TestClient]:
             yield test_client
     finally:
         app.dependency_overrides.clear()
+
+
+# --- Лабораторна 5: акаунти та заголовки авторизації для тестів -------------
+
+
+def create_account(
+    SessionFactory,
+    *,
+    email: str,
+    role: str = "user",
+    password: str = "password123",
+    full_name: str | None = None,
+) -> dict:
+    """Створює акаунт напряму в БД (хеш — як у справжній реєстрації)."""
+    with SessionFactory() as session:
+        account = Account(
+            email=email,
+            full_name=full_name,
+            password_hash=hash_password(password),
+            role=role,
+        )
+        session.add(account)
+        session.commit()
+        return {"id": account.id, "email": account.email, "role": account.role}
+
+
+def login_headers(client: TestClient, email: str, password: str = "password123") -> dict:
+    response = client.post("/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+@pytest.fixture()
+def admin_account(SessionFactory) -> dict:
+    return create_account(SessionFactory, email="admin@test.local", role="admin")
+
+
+@pytest.fixture()
+def employee_account(SessionFactory) -> dict:
+    return create_account(SessionFactory, email="employee@test.local", role="employee")
+
+
+@pytest.fixture()
+def customer_account(SessionFactory) -> dict:
+    return create_account(SessionFactory, email="customer1@test.local", role="user")
+
+
+@pytest.fixture()
+def customer2_account(SessionFactory) -> dict:
+    return create_account(SessionFactory, email="customer2@test.local", role="user")
+
+
+@pytest.fixture()
+def admin_headers(client, admin_account) -> dict:
+    return login_headers(client, admin_account["email"])
+
+
+@pytest.fixture()
+def employee_headers(client, employee_account) -> dict:
+    return login_headers(client, employee_account["email"])
+
+
+@pytest.fixture()
+def customer_headers(client, customer_account) -> dict:
+    return login_headers(client, customer_account["email"])
+
+
+@pytest.fixture()
+def customer2_headers(client, customer2_account) -> dict:
+    return login_headers(client, customer2_account["email"])

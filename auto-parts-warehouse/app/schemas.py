@@ -6,11 +6,12 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models import PART_CONDITIONS
+from app.models import ACCOUNT_ROLES, PART_CONDITIONS
 
 Condition = Literal["new", "used", "refurbished"]
+AccountRole = Literal["user", "employee", "admin"]
 
 
 class PartCreate(BaseModel):
@@ -23,6 +24,19 @@ class PartCreate(BaseModel):
     minimum_stock: int = Field(default=0, ge=0)
     unit_price: Decimal | None = Field(default=None, ge=0)
     attributes: dict[str, Any] = Field(default_factory=dict)
+
+
+class PartUpdate(BaseModel):
+    """Часткове оновлення номенклатури (лише адміністратор, PATCH /admin/parts)."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    category: str | None = Field(default=None, min_length=1, max_length=100)
+    manufacturer: str | None = Field(default=None, min_length=1, max_length=150)
+    condition: Condition | None = None
+    quantity_available: int | None = Field(default=None, ge=0)
+    minimum_stock: int | None = Field(default=None, ge=0)
+    unit_price: Decimal | None = Field(default=None, ge=0)
+    attributes: dict[str, Any] | None = None
 
 
 class PartOut(BaseModel):
@@ -84,6 +98,15 @@ class IssueCreate(BaseModel):
     workshop_id: int
     quantity: int = Field(gt=0)
     issued_at: datetime | None = None
+    # Лише персонал (комірник/адміністратор) може вказати власника-замовника;
+    # для звичайного користувача власник завжди форситься в його самого.
+    owner_id: int | None = None
+
+
+class IssueUpdate(BaseModel):
+    """Зміна видачі власником/персоналом (поки що — примітка до заявки)."""
+
+    notes: str | None = Field(default=None, max_length=1000)
 
 
 class IssueReturn(BaseModel):
@@ -97,6 +120,8 @@ class IssueOut(BaseModel):
     quantity: int
     issued_at: datetime
     returned_at: datetime | None
+    owner_id: int | None
+    notes: str | None
     part: PartBrief
     workshop: WorkshopBrief
 
@@ -109,5 +134,76 @@ class SummaryOut(BaseModel):
     total_units_available: int
 
 
-# Перевірка, що Literal і CHECK у БД не розійдуться при майбутніх правках.
+# --- Лабораторна 5: акаунти та токени ----------------------------------------
+
+
+def _normalize_email(value: Any) -> Any:
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+class RegisterRequest(BaseModel):
+    """Публічна реєстрація: роль завжди `user` (замовник)."""
+
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str | None = Field(default=None, max_length=255)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _normalize_email(cls, value: Any) -> Any:
+        return _normalize_email(value)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _normalize_email(cls, value: Any) -> Any:
+        return _normalize_email(value)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=1)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = None
+
+
+class TokenPairOut(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+
+
+class AccountOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    full_name: str | None
+    role: str
+    is_active: bool
+    created_at: datetime
+
+
+class AccountCreateRequest(RegisterRequest):
+    """Створення акаунта адміністратором (з будь-якою роллю)."""
+
+    role: AccountRole = "user"
+
+
+class AccountUpdateRequest(BaseModel):
+    """Адміністративне редагування акаунта: роль, активність, ім'я."""
+
+    role: AccountRole | None = None
+    is_active: bool | None = None
+    full_name: str | None = Field(default=None, max_length=255)
+
+
+# Перевірки, що Literal і CHECK у БД не розійдуться при майбутніх правках.
 assert set(PART_CONDITIONS) == set(Condition.__args__)  # type: ignore[attr-defined]
+assert set(ACCOUNT_ROLES) == set(AccountRole.__args__)  # type: ignore[attr-defined]

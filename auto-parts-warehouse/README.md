@@ -1,8 +1,19 @@
-# Склад автозапчастин — лабораторна робота 4
+# Склад автозапчастин — лабораторні роботи 4 і 5
 
-**Моделі даних, міграції Alembic і межі транзакції.** Сервіс переведено зі
-«схема в голові застосунку» на справжню базу даних PostgreSQL (JSONB),
-схему якої можна повністю відтворити однією командою `alembic upgrade head`.
+**Лабораторна 4.** Моделі даних, міграції Alembic і межі транзакції: схему
+можна повністю відтворити однією командою `alembic upgrade head`
+(PostgreSQL, JSONB), запити — у репозиторіях, межа транзакції — залежність
+`get_db`, проблему N+1 прибрано через `selectinload`, гонку на лічильнику
+запасу — атомарним `UPDATE ... WHERE quantity_available >= qty`.
+Звіт: [`REPORT.md`](REPORT.md).
+
+**Лабораторна 5.** API закрито так, щоб користувач бачив і змінював лише
+своє: реєстрація з хешуванням пароля (PBKDF2), JWT access/refresh із
+ротацією та відкликанням (logout), три ролі — замовник (`user`), комірник
+(`employee`), адміністратор (`admin`). Усі робочі маршрути закриті ланцюгом
+залежностей, група `/admin` — на рівні роутера, а заявки (`part_issues`)
+перевіряють власника умовою `owner_id = :current_user` у самому SQL-запиті.
+Звіт: [`REPORT_LAB5.md`](REPORT_LAB5.md).
 
 Предметна область (варіант «Склад автозапчастин: деталь із залишком,
 цех-замовник і видача»):
@@ -11,10 +22,8 @@
 |---|---|
 | `Part` (деталь) | каталожна позиція; лічильник доступних одиниць `quantity_available` |
 | `Workshop` (цех-замовник) | підрозділ, який отримує деталі зі складу |
-| `PartIssue` (видача) | подія видачі: `issued_at` і необов'язкова `returned_at` (повернення) |
-
-Повний опис рішень, обмежень, міграцій, N+1 і гонки на лічильнику —
-у [`REPORT.md`](REPORT.md) (звіт до здачі роботи).
+| `PartIssue` (заявка/видача) | власник `owner_id` (акаунт-замовник), `issued_at`, необов'язкова `returned_at` |
+| `Account` (лабораторна 5) | email, хеш пароля, роль |
 
 ## Швидкий старт
 
@@ -31,8 +40,8 @@ python -m pip install -r requirements.txt
 
 docker compose up -d db         # PostgreSQL 16; DATABASE_URL за замовчуванням уже підходить
 docker compose ps               # стовпець STATUS має бути running (healthy)
-python -m alembic upgrade head  # вся схема однією командою
-python -m app.seed              # 2000 рядків: 400 деталей + 100 цехів + 1500 видач
+python -m alembic upgrade head  # вся схема однією командою (міграції 0001–0003)
+python -m app.seed              # 2000 рядків + демо-акаунти (див. нижче)
 python -m uvicorn app.main:app --reload   # API: http://127.0.0.1:8000, документація: /docs
 ```
 
@@ -68,55 +77,76 @@ pip install -r requirements.txt
 
 docker compose up -d db          # PostgreSQL 16, DATABASE_URL за замовчуванням підходить
 alembic upgrade head             # вся схема однією командою
-python -m app.seed               # 2000 рядків: 400 деталей + 100 цехів + 1500 видач
+python -m app.seed               # 2000 рядків + демо-акаунти
 uvicorn app.main:app --reload    # API на http://127.0.0.1:8000
 ```
 
-### Варіант C: SQLite (бе�ічильники таблиць і сумарний запас |
+### Демо-акаунти (лише локальна база після `python -m app.seed`)
+
+| Email | Пароль | Роль |
+|---|---|---|
+| `admin@example.com` | `admin12345` | адміністратор |
+| `storekeeper@example.com` | `store12345` | комірник (працівник) |
+| `customer@example.com` | `user12345` | замовник (користувач) |
+
+Вхід: `POST /auth/login` → токени; далі заголовок
+`Authorization: Bearer <access_token>`.
+
+## Перевірки
+
+Ті самі команди в PowerShell і в bash (у PowerShell замість `alembic`
+можна `python -m alembic`; ланцюжку `&&` замість нього — дві окремі команди):
+
+```bash
+python -m pytest -q                       # 33 тести: API, обмеження, N+1, гонка, міграції, auth і доступ
+python scripts/demo_n1.py --limit 200     # N+1: наївно ~237 запитів проти сталих 3
+python scripts/demo_race.py               # гонка: oversell наївно → 1 видача після виправлення
+alembic history                            # ланцюг: 0001 -> 0002 -> 0003 (head)
+alembic downgrade 0002_add_part_condition && alembic upgrade head   # перевірка міграції 0003 на наявних рядках
+```
+
+## API
+
+Публічні (без токена): `POST /auth/register`, `POST /auth/login`,
+`POST /auth/refresh`. Решта — лише з access-токеном.
+
+| Маршрут | Доступ | Опис |
+|---|---|---|
+| `POST /auth/register` | публічно | реєстрація замовника (роль завжди `user`, пароль хешується) |
+| `POST /auth/login` | публічно | пара access+refresh токенів |
+| `POST /auth/refresh` | refresh-токен | ротація: стара пара відкликається |
+| `POST /auth/logout` | автентифікований | відкликає токени (204) |
+| `GET /auth/me` | автентифікований | «хто я» |
+| `GET /parts`, `GET /parts/{id}` | будь-яка роль | каталог деталей (фільтри за колонками) |
+| `GET /workshops`, `GET /workshops/{id}` | будь-яка роль | довідник цехів |
+| `GET /issues` | замовник — лише свої (`owner_id = я`), персонал — усі | заявки з вкладеними деталлю та цехом |
+| `GET /issues/{id}`, `PATCH /issues/{id}`, `DELETE /issues/{id}`, `POST /issues/{id}/return` | власник або персонал; чужа заявка → 404 | читання/зміна/видалення/повернення |
+| `POST /issues` | автентифікований; замовник створює «на себе», персонал може вказати `owner_id` | атомарне списання запасу |
+| `POST/PATCH/DELETE /admin/parts[/{id}]` | **admin** (рівень роутера) | номенклатура |
+| `POST /admin/workshops` | **admin** | створення цеху |
+| `GET/POST/PATCH /admin/users[/{id}]` | **admin** | акаунти та ролі |
+| `GET /stats/summary` | employee, admin | зведення |
 
 Фільтрів за ключами JSONB-колонки `parts.attributes` не існує: кожен
-параметр відповідає окремій колонці (див. таблицю в `REPORT.md`).
+параметр відповідає окремій колонці (див. звіт лабораторної 4).
 
 ## Структура
 
 ```
 app/
-  models.py          # SQLAlchemy 2.0: іменовані обмеження, 1 складений індекс, 1 JSONB
+  models.py          # SQLAlchemy 2.0: Part, Workshop, PartIssue, Account, RevokedToken
+  security.py        # PBKDF2-хешування паролів і JWT (access/refresh, PyJWT)
+  deps.py            # get_current_claims -> get_current_user -> require_role(...)
   db.py              # get_db — межа транзакції як залежність (коміт/відкат)
-  repositories/      # шар доступу до даних (без commit; selectinload проти N+1)
-  services.py        # IssueService: атомарне списання/повернення лічильника
+  repositories/      # Part/Workshop/Issue/Account: запити, умова власника в SQL, без commit
+  services.py        # IssueService (атомарність) і AuthService (токени, ротація, logout)
   schemas.py         # DTO Pydantic
-  main.py            # FastAPI endpoints
-  seed.py            # детерміноване наповнення: рівно 2000 рядків
-alembic/
-  versions/0001_initial_schema.py        # три таблиці + індекс + JSONB
-  versions/0002_add_part_condition.py    # NOT NULL-колонка на непорожній таблиці (backfill)
+  main.py            # FastAPI: auth / protected / admin / staff роутери
+  seed.py            # 2000 рядків + демо-акаунти трьох ролей
+alembic/versions/
+  0001_initial_schema.py            # три таблиці + індекс + JSONB
+  0002_add_part_condition.py        # NOT NULL-колонка на непорожній таблиці (backfill)
+  0003_accounts_and_issue_owner.py  # accounts, revoked_tokens, part_issues.owner_id
 scripts/demo_n1.py, scripts/demo_race.py
-tests/               # pytest: API, CHECK/UNIQUE, N+1, гонка, ланцюг міграцій
-```
-�и; фільтри: `is_active`, `search` (code/name/responsible_person) |
-| `GET /issues` | видачі з вкладеними деталлю та цехом; фільтри за колонками: `part_id`, `workshop_id`, `status=open\|returned`, `issued_from`, `issued_to` |
-| `POST /issues` | видача: атомарно списує запас (не вистачає → 409) |
-| `POST /issues/{id}/return` | повернення: повертає запас (повторне повернення → 409) |
-| `GET /stats/summary` | лічильники таблиць і сумарний запас |
-
-Фільтрів за ключами JSONB-колонки `parts.attributes` не існує: кожен
-параметр відповідає окремій колонці (див. таблицю в `REPORT.md`).
-
-## Структура
-
-```
-app/
-  models.py          # SQLAlchemy 2.0: іменовані обмеження, 1 складений індекс, 1 JSONB
-  db.py              # get_db — межа транзакції як залежність (коміт/відкат)
-  repositories/      # шар доступу до даних (без commit; selectinload проти N+1)
-  services.py        # IssueService: атомарне списання/повернення лічильника
-  schemas.py         # DTO Pydantic
-  main.py            # FastAPI endpoints
-  seed.py            # детерміноване наповнення: рівно 2000 рядків
-alembic/
-  versions/0001_initial_schema.py        # три таблиці + індекс + JSONB
-  versions/0002_add_part_condition.py    # NOT NULL-колонка на непорожній таблиці (backfill)
-scripts/demo_n1.py, scripts/demo_race.py
-tests/               # pytest: API, CHECK/UNIQUE, N+1, гонка, ланцюг міграцій
+tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth/ролі/власник
 ```
