@@ -1,13 +1,19 @@
-"""HTTP API складу автозапчастин (FastAPI), лабораторні 4–6.
+"""HTTP API складу автозапчастин (FastAPI), лабораторні 4–7.
 
-Лабораторна 6:
-* усі помилки — єдиний формат Problem (`application/problem+json`),
-  обробники та middleware із `X-Request-ID` зареєстровано в `app/errors.py`;
-* ресурс `Part` версіоновано: v1 (існуючі маршрути `/parts`) отримала сумісну
-  зміну — нове поле `unit`; заголовки `Deprecation`/`Sunset` оголошують план
-  виведення, після Sunset v1 відповідає 410 Gone;
-* v2 (`/v2/parts`) — несумісна зміна схеми: кількість та одиниця окремими
-  полями `quantity` і `unit` замість v1 `quantity_available`.
+Лабораторні 5–6: акаунти/JWT/ролі; єдиний формат помилки Problem; версіонування
+ресурсу Part (v1 із сумісною зміною `unit`, несумісна v2, Deprecation/Sunset/410).
+
+Лабораторна 7: повна документація OpenAPI —
+* метадані застосунку (версія, опис, перелік серверів);
+* теги з описами на всі групи маршрутів (`tags_metadata`);
+* імена операцій за правилом `<група>_<дія>[_v1|_v2]` — явний `operation_id`
+  на кожному маршруті (стабільні імена для згенерованого клієнта);
+* `summary` + `description` + схема відповіді на кожному маршруті;
+* усі реальні коди відповідей, де помилки — схема єдиного формату Problem;
+* приклад на кожну вхідну схему (`json_schema_extra` у `app/schemas.py`)
+  та набори названих прикладів (`openapi_examples`) на ключових маршрутах.
+Фіксована копія специфікації — `spec.json` у корені проєкту (тест на дрейф
+у `tests/test_openapi.py`).
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from app.errors import (
     FieldError,
     GoneError,
     NotFoundError,
+    Problem,
     RequestIdMiddleware,
     ValidationProblemError,
     register_error_handlers,
@@ -59,23 +66,159 @@ from app.schemas import (
 )
 from app.services import AuthService, IssueService
 
-app = FastAPI(title="Склад автозапчастин", version="3.0.0")
+# --- Метадані OpenAPI (лабораторна 7) -------------------------------------------
+
+TAGS_METADATA: list[dict[str, Any]] = [
+    {
+        "name": "auth",
+        "description": (
+            "Публічна реєстрація, вхід за email і паролем, оновлення (ротація) "
+            "та відкликання (logout) JWT-токенів, профіль поточного користувача. "
+            "Ролі: `user` — замовник, `employee` — комірник, `admin` — адміністратор."
+        ),
+    },
+    {
+        "name": "parts",
+        "description": (
+            "Каталог автозапчастин. Версія v1: `quantity_available` плюс сумісно "
+            "додана одиниця виміру `unit`; відповіді несуть заголовки "
+            "`Deprecation`/`Sunset`, після Sunset v1 відповідає 410 Gone. "
+            "Версія v2 (несумісна схема): кількість та одиниця окремими полями "
+            "`quantity` і `unit`."
+        ),
+    },
+    {
+        "name": "workshops",
+        "description": "Довідник цехів-виконавців, яким видаються деталі зі складу.",
+    },
+    {
+        "name": "issues",
+        "description": (
+            "Заявки на видачу деталей: списання залишку при створенні, повернення "
+            "на склад. Замовник бачить і змінює лише власні заявки (`owner_id = я`, "
+            "умова в SQL); чужа заявка для нього — 404."
+        ),
+    },
+    {
+        "name": "admin",
+        "description": (
+            "Адміністрування, лише роль `admin` (закрито на рівні роутера): "
+            "номенклатура, цехи, акаунти й ролі користувачів."
+        ),
+    },
+    {
+        "name": "stats",
+        "description": "Зведення по складу для персоналу (`employee`, `admin`).",
+    },
+    {"name": "health", "description": "Публічна перевірка живості сервісу."},
+]
+
+API_DESCRIPTION = """
+API складу автозапчастин: каталог деталей і цехів, заявки на видачу зі складу
+(списання залишку), акаунти трьох ролей — замовник (`user`), комірник
+(`employee`), адміністратор (`admin`).
+
+**Авторизація.** Публічні лише `POST /auth/register`, `POST /auth/login`,
+`POST /auth/refresh` і `GET /health`. Решта маршрутів вимагає access-токен:
+`Authorization: Bearer <токен>`. Refresh-токен ротується при оновленні,
+logout відкликає обидва токени.
+
+**Помилки.** Усі помилки — один формат RFC 9457 Problem
+(`application/problem+json`): `type`, `title`, `status`, `detail`,
+`instance`, `request_id`. Для 422 поле `errors[]` містить per-field деталі;
+для 409 — видоспецифічні поля (`part_id`, `requested_quantity`,
+`available_quantity` або `issue_id`, `returned_at`, `owner_id`).
+Кожна відповідь має заголовок `X-Request-ID` (echo клієнтського або
+згенерований) — те саме значення є в полі `request_id` тіла помилки.
+
+**Версіонування.** Ресурс `Part`: v1 сумісно розширено полем `unit`;
+v2 — несумісна схема (`quantity` і `unit` окремими полями). v1 анонсує
+виведення заголовками `Deprecation`/`Sunset`; після Sunset — 410 Gone.
+
+**Пагинація.** Списки: `limit` (1–1000, за замовчуванням 100) та `offset`.
+Фільтрів за ключами JSONB-колонки `parts.attributes` немає — кожен параметр
+відповідає окремій колонці.
+"""
+
+def _create_app() -> FastAPI:
+    """FastAPI до 0.170 приймав `tags_metadata`, новіші — `openapi_tags`."""
+    kwargs: dict[str, Any] = {
+        "title": "Склад автозапчастин",
+        "version": "3.1.0",
+        "description": API_DESCRIPTION,
+        "servers": [
+            {"url": "http://localhost:8000", "description": "Локальний сервер розробки"},
+            {
+                "url": "https://api.auto-parts-warehouse.example",
+                "description": "Продакшн (демо)",
+            },
+        ],
+    }
+    try:
+        return FastAPI(**kwargs, openapi_tags=TAGS_METADATA)
+    except TypeError:
+        return FastAPI(**kwargs, tags_metadata=TAGS_METADATA)  # type: ignore[call-arg]
+
+
+app = _create_app()
 app.add_middleware(RequestIdMiddleware)
 register_error_handlers(app)
 
-auth_router = APIRouter(prefix="/auth", tags=["Аутентифікація"])
-protected_router = APIRouter(dependencies=[Depends(get_current_user)], tags=["Дані складу"])
+# Правило імен операцій: operationId = "<група>_<дія>[_v1|_v2]" (snake_case),
+# група = теґ маршруту. Імена стабільні й використовуються згенерованим клієнтом.
+auth_router = APIRouter(prefix="/auth", tags=["auth"])
+parts_router = APIRouter(
+    tags=["parts"], dependencies=[Depends(get_current_user)]
+)
+workshops_router = APIRouter(
+    tags=["workshops"], dependencies=[Depends(get_current_user)]
+)
+issues_router = APIRouter(
+    tags=["issues"], dependencies=[Depends(get_current_user)]
+)
 admin_router = APIRouter(
     prefix="/admin",
-    tags=["Адміністрування"],
+    tags=["admin"],
     dependencies=[Depends(require_role("admin"))],
 )
 staff_router = APIRouter(
-    tags=["Зведення"], dependencies=[Depends(require_role(ROLE_EMPLOYEE, "admin"))]
+    tags=["stats"], dependencies=[Depends(require_role(ROLE_EMPLOYEE, "admin"))]
 )
 
+# --- Реальні коди помилок зі схемою Problem (лабораторні 6–7) -----------------
 
-@app.get("/health")
+ERROR_DESCRIPTIONS: dict[int, str] = {
+    401: "Не авторизовано: access-токен відсутній, недійсний або відкликаний (Problem).",
+    403: "Заборонено: роль поточного акаунта не дозволена для цього маршруту (Problem).",
+    404: "Ресурс не знайдено або недоступний поточному користувачу (Problem).",
+    409: (
+        "Конфлікт стану ресурсу: недостатньо одиниць на залишку, заявку вже "
+        "завершено або дубль унікального поля (Problem із видоспецифічними "
+        "полями: part_id/requested_quantity/available_quantity, "
+        "issue_id/returned_at/owner_id, resource/field/value)."
+    ),
+    422: "Помилка валідації запиту: Problem із полем errors[] ({field, message, code}).",
+    410: "Версію v1 ресурсу виведено з експлуатації після Sunset; використовуйте /v2/parts (Problem).",
+    503: "Сервіс тимчасово недоступний; заголовок Retry-After підказує паузу перед повтором (Problem).",
+}
+
+
+def _errors(*codes: int) -> dict[int, dict[str, Any]]:
+    """responses із єдиною схемою помилки Problem для перелічених кодів."""
+    return {
+        code: {"model": Problem, "description": ERROR_DESCRIPTIONS[code]} for code in codes
+    }
+
+
+@app.get(
+    "/health",
+    tags=["health"],
+    operation_id="health_check",
+    summary="Перевірка живості сервісу",
+    description="Публічний маршрут без авторизації: повертає `{\"status\": \"ok\"}`, "
+    "якщо застосунок відповідає. Заголовок `X-Request-ID` додає middleware.",
+    responses={200: {"description": "Сервіс працює"}},
+)
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
@@ -123,7 +266,16 @@ def _to_part_v2(part: Part) -> PartV2Out:
 # -- Аутентифікація ----------------------------------------------------------
 
 
-@auth_router.post("/register", response_model=AccountOut, status_code=201)
+@auth_router.post(
+    "/register",
+    response_model=AccountOut,
+    status_code=201,
+    operation_id="auth_register",
+    summary="Реєстрація нового акаунта",
+    description="Публічна реєстрація. Роль завжди `user` (замовник); пароль "
+    "зберігається лише як PBKDF2-хеш. Дубль email — 409 `duplicate-resource`.",
+    responses=_errors(409, 422, 503),
+)
 def register(payload: RegisterRequest, session: Session = Depends(get_db)) -> Account:
     """Публічна реєстрація: роль завжди `user` (замовник), пароль хешується."""
     return AuthService(session).register(
@@ -131,17 +283,56 @@ def register(payload: RegisterRequest, session: Session = Depends(get_db)) -> Ac
     )
 
 
-@auth_router.post("/login", response_model=TokenPairOut)
-def login(payload: LoginRequest, session: Session = Depends(get_db)) -> dict:
+@auth_router.post(
+    "/login",
+    response_model=TokenPairOut,
+    operation_id="auth_login",
+    summary="Вхід: отримання пари токенів",
+    description="Перевіряє email+пароль і видає access (30 хв) та refresh (7 діб) "
+    "токени. Невірні облікові дані — 401 Problem без розкриття, чого саме бракує.",
+    responses=_errors(401, 422, 503),
+)
+def login(
+    payload: LoginRequest = Body(
+        ...,
+        openapi_examples={
+            "storekeeper": {
+                "summary": "Вхід комірника (демо-акаунт після seed)",
+                "value": {"email": "storekeeper@example.com", "password": "store12345"},
+            },
+            "customer": {
+                "summary": "Вхід замовника (демо-акаунт після seed)",
+                "value": {"email": "customer@example.com", "password": "user12345"},
+            },
+        },
+    ),
+    session: Session = Depends(get_db),
+) -> dict:
     return AuthService(session).login(email=payload.email, password=payload.password)
 
 
-@auth_router.post("/refresh", response_model=TokenPairOut)
+@auth_router.post(
+    "/refresh",
+    response_model=TokenPairOut,
+    operation_id="auth_refresh",
+    summary="Оновлення токенів (ротація)",
+    description="Обмінює чинний refresh-токен на нову пару; старий refresh "
+    "відкликається, тож повторне використання — 401.",
+    responses=_errors(401, 422, 503),
+)
 def refresh(payload: RefreshRequest, session: Session = Depends(get_db)) -> dict:
     return AuthService(session).refresh(refresh_token=payload.refresh_token)
 
 
-@auth_router.post("/logout", status_code=204)
+@auth_router.post(
+    "/logout",
+    status_code=204,
+    operation_id="auth_logout",
+    summary="Вихід: відкликання токенів",
+    description="Відкликає поточний access-токен, а якщо передано refresh-токен — "
+    "і його. Успішний вихід: 204 без тіла.",
+    responses={204: {"description": "Токени відкликано, тіло відсутнє"}, **_errors(401, 422, 503)},
+)
 def logout(
     payload: LogoutRequest | None = Body(default=None),
     claims: dict[str, Any] = Depends(get_current_claims),
@@ -156,7 +347,14 @@ def logout(
     return Response(status_code=204)
 
 
-@auth_router.get("/me", response_model=AccountOut)
+@auth_router.get(
+    "/me",
+    response_model=AccountOut,
+    operation_id="auth_me",
+    summary="Поточний акаунт",
+    description="Повертає профіль автентифікованого користувача за access-токеном.",
+    responses=_errors(401, 503),
+)
 def me(current_user: Account = Depends(get_current_user)) -> Account:
     return current_user
 
@@ -164,7 +362,16 @@ def me(current_user: Account = Depends(get_current_user)) -> Account:
 # -- Деталі v1: читання автентифікованим, із Deprecation/Sunset ----------------
 
 
-@protected_router.get("/parts", response_model=list[PartOut])
+@parts_router.get(
+    "/parts",
+    response_model=list[PartOut],
+    operation_id="parts_list_v1",
+    summary="Список деталей (v1)",
+    description="Каталог деталей версії v1 з фільтрами за колонками (`category`, "
+    "`manufacturer`, `condition`, кількість, підрядок у sku/name). Відповідь "
+    "несе заголовки `Deprecation`/`Sunset`; після Sunset — 410 Gone.",
+    responses=_errors(401, 410, 422, 503),
+)
 def list_parts(
     response: Response,
     category: str | None = Query(None, description="Фільтр за колонкою category"),
@@ -195,7 +402,15 @@ def list_parts(
     )
 
 
-@protected_router.get("/parts/{part_id}", response_model=PartOut)
+@parts_router.get(
+    "/parts/{part_id}",
+    response_model=PartOut,
+    operation_id="parts_get_v1",
+    summary="Деталь за id (v1)",
+    description="Одна деталь у схемі v1 (`quantity_available` + сумісно додана "
+    "`unit`). Заголовки `Deprecation`/`Sunset`; після Sunset — 410 Gone.",
+    responses=_errors(401, 404, 410, 422, 503),
+)
 def get_part(
     response: Response, part_id: int, session: Session = Depends(get_db)
 ) -> Part:
@@ -210,7 +425,15 @@ def get_part(
 # -- Деталі v2: несумісна схема (quantity і unit — окремими полями) -----------
 
 
-@protected_router.get("/v2/parts", response_model=list[PartV2Out])
+@parts_router.get(
+    "/v2/parts",
+    response_model=list[PartV2Out],
+    operation_id="parts_list_v2",
+    summary="Список деталей (v2)",
+    description="Каталог деталей версії v2: кількість та одиниця — окремими "
+    "полями `quantity` і `unit` (несумісно зі схемою v1 навмисно).",
+    responses=_errors(401, 422, 503),
+)
 def list_parts_v2(
     category: str | None = Query(None, description="Фільтр за колонкою category"),
     manufacturer: str | None = Query(None, description="Фільтр за колонкою manufacturer"),
@@ -235,7 +458,15 @@ def list_parts_v2(
     return [_to_part_v2(part) for part in parts]
 
 
-@protected_router.get("/v2/parts/{part_id}", response_model=PartV2Out)
+@parts_router.get(
+    "/v2/parts/{part_id}",
+    response_model=PartV2Out,
+    operation_id="parts_get_v2",
+    summary="Деталь за id (v2)",
+    description="Одна деталь у схемі v2: `quantity` (int) і `unit` — окремі "
+    "поля; поля `quantity_available` зі схеми v1 тут немає.",
+    responses=_errors(401, 404, 422, 503),
+)
 def get_part_v2(part_id: int, session: Session = Depends(get_db)) -> PartV2Out:
     part = PartRepository(session).get_by_id(part_id)
     if part is None:
@@ -246,7 +477,15 @@ def get_part_v2(part_id: int, session: Session = Depends(get_db)) -> PartV2Out:
 # -- Цехи: читання — усім автентифікованим ------------------------------------
 
 
-@protected_router.get("/workshops", response_model=list[WorkshopOut])
+@workshops_router.get(
+    "/workshops",
+    response_model=list[WorkshopOut],
+    operation_id="workshops_list",
+    summary="Список цехів",
+    description="Довідник цехів із фільтром за активністю та підрядком пошуку "
+    "в code/name/responsible_person.",
+    responses=_errors(401, 422, 503),
+)
 def list_workshops(
     is_active: bool | None = Query(None, description="Фільтр за колонкою is_active"),
     search: str | None = Query(None, description="Підрядок у code, name або responsible_person"),
@@ -259,7 +498,14 @@ def list_workshops(
     )
 
 
-@protected_router.get("/workshops/{workshop_id}", response_model=WorkshopOut)
+@workshops_router.get(
+    "/workshops/{workshop_id}",
+    response_model=WorkshopOut,
+    operation_id="workshops_get",
+    summary="Цех за id",
+    description="Один цех довідника; відсутній id — 404 Problem.",
+    responses=_errors(401, 404, 422, 503),
+)
 def get_workshop(workshop_id: int, session: Session = Depends(get_db)) -> Workshop:
     workshop = WorkshopRepository(session).get_by_id(workshop_id)
     if workshop is None:
@@ -270,7 +516,16 @@ def get_workshop(workshop_id: int, session: Session = Depends(get_db)) -> Worksh
 # -- Видачі (заявки): доступ за власником — умовою в SQL-запиті ----------------
 
 
-@protected_router.get("/issues", response_model=list[IssueOut])
+@issues_router.get(
+    "/issues",
+    response_model=list[IssueOut],
+    operation_id="issues_list",
+    summary="Список заявок на видачу",
+    description="Заявки з вкладеними деталлю та цехом. Замовник (`user`) бачить "
+    "лише власні (`owner_id = я` умовою в SQL), персонал — усі. Фільтри: "
+    "part/workshop/owner, статус open/returned, період issued_at.",
+    responses=_errors(401, 422, 503),
+)
 def list_issues(
     part_id: int | None = Query(None, description="Фільтр за колонкою part_id"),
     workshop_id: int | None = Query(None, description="Фільтр за колонкою workshop_id"),
@@ -300,7 +555,15 @@ def list_issues(
     )
 
 
-@protected_router.get("/issues/{issue_id}", response_model=IssueOut)
+@issues_router.get(
+    "/issues/{issue_id}",
+    response_model=IssueOut,
+    operation_id="issues_get",
+    summary="Заявка за id",
+    description="Одна заявка з вкладеними деталлю та цехом. Чужа заявка для "
+    "замовника — 404 (існування не розкривається).",
+    responses=_errors(401, 404, 422, 503),
+)
 def get_issue(
     issue_id: int,
     current_user: Account = Depends(get_current_user),
@@ -316,9 +579,32 @@ def get_issue(
     return issue
 
 
-@protected_router.post("/issues", response_model=IssueOut, status_code=201)
+@issues_router.post(
+    "/issues",
+    response_model=IssueOut,
+    status_code=201,
+    operation_id="issues_create",
+    summary="Оформити видачу деталі зі складу",
+    description="Атомарно списує кількість із залишку та створює заявку. "
+    "Замовник створює заявку на себе; персонал може вказати `owner_id`. "
+    "Не вистачає залишку — 409 `insufficient-stock` із полями `part_id`, "
+    "`requested_quantity`, `available_quantity`.",
+    responses=_errors(401, 404, 409, 422, 503),
+)
 def create_issue(
-    payload: IssueCreate,
+    payload: IssueCreate = Body(
+        ...,
+        openapi_examples={
+            "from_stock": {
+                "summary": "Видача двох одиниць деталі цеху",
+                "value": {"part_id": 1, "workshop_id": 1, "quantity": 2},
+            },
+            "with_owner": {
+                "summary": "Комірник створює заявку для конкретного замовника",
+                "value": {"part_id": 1, "workshop_id": 1, "quantity": 1, "owner_id": 3},
+            },
+        },
+    ),
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> PartIssue:
@@ -335,7 +621,16 @@ def create_issue(
     return created
 
 
-@protected_router.post("/issues/{issue_id}/return", response_model=IssueOut)
+@issues_router.post(
+    "/issues/{issue_id}/return",
+    response_model=IssueOut,
+    operation_id="issues_return",
+    summary="Повернути деталь на склад",
+    description="Завершує заявку та повертає одиниці на залишок одним "
+    "атомарним UPDATE. Повторне повернення — 409 `issue-already-completed`; "
+    "дата повернення раніше за видачу — 422.",
+    responses=_errors(401, 404, 409, 422, 503),
+)
 def return_issue(
     issue_id: int,
     payload: IssueReturn,
@@ -350,7 +645,15 @@ def return_issue(
     return returned
 
 
-@protected_router.patch("/issues/{issue_id}", response_model=IssueOut)
+@issues_router.patch(
+    "/issues/{issue_id}",
+    response_model=IssueOut,
+    operation_id="issues_update",
+    summary="Оновити примітку заявки",
+    description="Частково змінює заявку власника (примітку). Чужа заявка для "
+    "замовника — 404.",
+    responses=_errors(401, 404, 422, 503),
+)
 def update_issue(
     issue_id: int,
     payload: IssueUpdate,
@@ -365,7 +668,15 @@ def update_issue(
     return updated
 
 
-@protected_router.delete("/issues/{issue_id}", status_code=204)
+@issues_router.delete(
+    "/issues/{issue_id}",
+    status_code=204,
+    operation_id="issues_delete",
+    summary="Видалити заявку",
+    description="Видаляє заявку; незавершена видача повертає одиниці на склад "
+    "у тій самій транзакції. Успішно — 204 без тіла.",
+    responses={204: {"description": "Заявку видалено, тіло відсутнє"}, **_errors(401, 404, 422, 503)},
+)
 def delete_issue(
     issue_id: int,
     current_user: Account = Depends(get_current_user),
@@ -378,9 +689,54 @@ def delete_issue(
 # -- Адміністрування (лише admin; закрито на рівні роутера) --------------------
 
 
-@admin_router.post("/parts", response_model=PartOut, status_code=201)
+@admin_router.post(
+    "/parts",
+    response_model=PartOut,
+    status_code=201,
+    operation_id="admin_parts_create",
+    summary="Створити деталь (admin)",
+    description="Додає позицію номенклатури. Дубль `sku` — 409 "
+    "`duplicate-resource`. Відповідь v1 несе заголовки `Deprecation`/`Sunset`.",
+    responses=_errors(401, 403, 409, 422, 503),
+)
 def create_part(
-    payload: PartCreate, response: Response, session: Session = Depends(get_db)
+    response: Response,
+    payload: PartCreate = Body(
+        ...,
+        openapi_examples={
+            "new_part": {
+                "summary": "Нова деталь на склад",
+                "value": {
+                    "sku": "BRK-1042",
+                    "name": "Колодки гальмівні передні",
+                    "category": "Гальмівна система",
+                    "manufacturer": "Brembo",
+                    "condition": "new",
+                    "quantity_available": 24,
+                    "unit": "компл",
+                    "minimum_stock": 4,
+                    "unit_price": "1899.99",
+                    "attributes": {"OEM": "5Q0698151"},
+                },
+            },
+            "used_part": {
+                "summary": "Деталь, що була у вжитку",
+                "value": {
+                    "sku": "ALT-2210",
+                    "name": "Генератор відновлений",
+                    "category": "Електрообладнання",
+                    "manufacturer": "Valeo",
+                    "condition": "used",
+                    "quantity_available": 3,
+                    "unit": "шт",
+                    "minimum_stock": 1,
+                    "unit_price": "4200.00",
+                    "attributes": {"OEM": "06F903023F"},
+                },
+            },
+        },
+    ),
+    session: Session = Depends(get_db),
 ) -> Part:
     _add_v1_deprecation_headers(response)
     part = Part(**payload.model_dump())
@@ -395,7 +751,15 @@ def create_part(
         ) from exc
 
 
-@admin_router.patch("/parts/{part_id}", response_model=PartOut)
+@admin_router.patch(
+    "/parts/{part_id}",
+    response_model=PartOut,
+    operation_id="admin_parts_update",
+    summary="Оновити деталь (admin)",
+    description="Часткове оновлення позиції номенклатури; передаються лише "
+    "змінені поля. Порушення цілісності — 409.",
+    responses=_errors(401, 403, 404, 409, 422, 503),
+)
 def update_part(
     part_id: int,
     payload: PartUpdate,
@@ -417,7 +781,15 @@ def update_part(
     return part
 
 
-@admin_router.delete("/parts/{part_id}", status_code=204)
+@admin_router.delete(
+    "/parts/{part_id}",
+    status_code=204,
+    operation_id="admin_parts_delete",
+    summary="Видалити деталь (admin)",
+    description="Видаляє позицію номенклатури. Деталь із видачами видалити не "
+    "можна (RESTRICT) — 409. Успішно — 204 без тіла.",
+    responses={204: {"description": "Деталь видалено, тіло відсутнє"}, **_errors(401, 403, 404, 409, 422, 503)},
+)
 def delete_part(
     part_id: int, response: Response, session: Session = Depends(get_db)
 ) -> Response:
@@ -437,7 +809,15 @@ def delete_part(
     return Response(status_code=204)
 
 
-@admin_router.post("/workshops", response_model=WorkshopOut, status_code=201)
+@admin_router.post(
+    "/workshops",
+    response_model=WorkshopOut,
+    status_code=201,
+    operation_id="admin_workshops_create",
+    summary="Створити цех (admin)",
+    description="Додає цех до довідника. Дубль `code` — 409 `duplicate-resource`.",
+    responses=_errors(401, 403, 409, 422, 503),
+)
 def create_workshop(
     payload: WorkshopCreate, session: Session = Depends(get_db)
 ) -> Workshop:
@@ -453,7 +833,15 @@ def create_workshop(
         ) from exc
 
 
-@admin_router.get("/users", response_model=list[AccountOut])
+@admin_router.get(
+    "/users",
+    response_model=list[AccountOut],
+    operation_id="admin_users_list",
+    summary="Список акаунтів (admin)",
+    description="Усі акаунти з фільтрами за роллю/активністю та підрядком в "
+    "email/full_name. Хеші паролів ніколи не повертаються.",
+    responses=_errors(401, 403, 422, 503),
+)
 def list_users(
     role: Literal["user", "employee", "admin"] | None = Query(
         None, description="Фільтр за колонкою role"
@@ -469,7 +857,16 @@ def list_users(
     )
 
 
-@admin_router.post("/users", response_model=AccountOut, status_code=201)
+@admin_router.post(
+    "/users",
+    response_model=AccountOut,
+    status_code=201,
+    operation_id="admin_users_create",
+    summary="Створити акаунт із роллю (admin)",
+    description="Єдиний спосіб завести акаунт персоналу: публічна реєстрація "
+    "завжди дає роль `user`. Дубль email — 409.",
+    responses=_errors(401, 403, 409, 422, 503),
+)
 def create_user(payload: AccountCreateRequest, session: Session = Depends(get_db)) -> Account:
     return AuthService(session).register(
         email=payload.email,
@@ -479,7 +876,15 @@ def create_user(payload: AccountCreateRequest, session: Session = Depends(get_db
     )
 
 
-@admin_router.patch("/users/{user_id}", response_model=AccountOut)
+@admin_router.patch(
+    "/users/{user_id}",
+    response_model=AccountOut,
+    operation_id="admin_users_update",
+    summary="Змінити роль/активність акаунта (admin)",
+    description="Адміністративне редагування: роль, активність, ім'я. "
+    "Деактивація власного акаунта — 422.",
+    responses=_errors(401, 403, 404, 409, 422, 503),
+)
 def update_user(
     user_id: int,
     payload: AccountUpdateRequest,
@@ -514,7 +919,15 @@ def update_user(
 # -- Зведення (персонал) -------------------------------------------------------
 
 
-@staff_router.get("/stats/summary", response_model=SummaryOut)
+@staff_router.get(
+    "/stats/summary",
+    response_model=SummaryOut,
+    operation_id="stats_summary",
+    summary="Зведення по складу (персонал)",
+    description="Лічильники деталей, цехів і заявок та сумарний залишок "
+    "одиниць. Доступ — лише `employee` і `admin`.",
+    responses=_errors(401, 403, 503),
+)
 def summary(session: Session = Depends(get_db)) -> SummaryOut:
     return SummaryOut(
         parts_count=session.scalar(select(func.count()).select_from(Part)) or 0,
@@ -531,5 +944,7 @@ def summary(session: Session = Depends(get_db)) -> SummaryOut:
 
 app.include_router(auth_router)
 app.include_router(admin_router)
-app.include_router(protected_router)
+app.include_router(parts_router)
+app.include_router(workshops_router)
+app.include_router(issues_router)
 app.include_router(staff_router)

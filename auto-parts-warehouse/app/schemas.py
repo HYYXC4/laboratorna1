@@ -16,6 +16,8 @@ PartUnit = Literal["шт", "кг", "л", "м", "компл"]
 
 
 class PartCreate(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"sku": "BRK-1042", "name": "Колодки гальмівні передні", "category": "Гальмівна система", "manufacturer": "Brembo", "condition": "new", "quantity_available": 24, "unit": "компл", "minimum_stock": 4, "unit_price": "1899.99", "attributes": {"OEM": "5Q0698151"}}})
+
     sku: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=255)
     category: str = Field(min_length=1, max_length=100)
@@ -30,6 +32,8 @@ class PartCreate(BaseModel):
 
 class PartUpdate(BaseModel):
     """Часткове оновлення номенклатури (лише адміністратор, PATCH /admin/parts)."""
+
+    model_config = ConfigDict(json_schema_extra={"example": {"condition": "used", "quantity_available": 10, "unit_price": "1200.00", "attributes": {"OEM": "5Q0698151"}}})
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     category: str | None = Field(default=None, min_length=1, max_length=100)
@@ -98,6 +102,8 @@ class PartBrief(BaseModel):
 
 
 class WorkshopCreate(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"code": "ENG-01", "name": "Двигунна дільниця", "responsible_person": "Петренко І. П.", "is_active": True}})
+
     code: str = Field(min_length=2, max_length=32)
     name: str = Field(min_length=1, max_length=255)
     responsible_person: str | None = None
@@ -123,6 +129,8 @@ class WorkshopBrief(BaseModel):
 
 
 class IssueCreate(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"part_id": 1, "workshop_id": 1, "quantity": 2}})
+
     part_id: int
     workshop_id: int
     quantity: int = Field(gt=0)
@@ -135,10 +143,14 @@ class IssueCreate(BaseModel):
 class IssueUpdate(BaseModel):
     """Зміна видачі власником/персоналом (поки що — примітка до заявки)."""
 
+    model_config = ConfigDict(json_schema_extra={"example": {"notes": "Потрібно до п'ятниці, наряд 118"}})
+
     notes: str | None = Field(default=None, max_length=1000)
 
 
 class IssueReturn(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"returned_at": "2027-01-05T09:30:00Z"}})
+
     returned_at: datetime | None = None
 
 
@@ -173,6 +185,8 @@ def _normalize_email(value: Any) -> Any:
 class RegisterRequest(BaseModel):
     """Публічна реєстрація: роль завжди `user` (замовник)."""
 
+    model_config = ConfigDict(json_schema_extra={"example": {"email": "new.customer@example.com", "password": "password123", "full_name": "Новий Замовник"}})
+
     email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     password: str = Field(min_length=8, max_length=128)
     full_name: str | None = Field(default=None, max_length=255)
@@ -184,6 +198,8 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"email": "storekeeper@example.com", "password": "store12345"}})
+
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=128)
 
@@ -194,10 +210,14 @@ class LoginRequest(BaseModel):
 
 
 class RefreshRequest(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.приклад-refresh-токена"}})
+
     refresh_token: str = Field(min_length=1)
 
 
 class LogoutRequest(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.приклад-refresh-токена"}})
+
     refresh_token: str | None = None
 
 
@@ -222,11 +242,15 @@ class AccountOut(BaseModel):
 class AccountCreateRequest(RegisterRequest):
     """Створення акаунта адміністратором (з будь-якою роллю)."""
 
+    model_config = ConfigDict(json_schema_extra={"example": {"email": "mechanic@example.com", "password": "password123", "full_name": "Механік Дільниці", "role": "employee"}})
+
     role: AccountRole = "user"
 
 
 class AccountUpdateRequest(BaseModel):
     """Адміністративне редагування акаунта: роль, активність, ім'я."""
+
+    model_config = ConfigDict(json_schema_extra={"example": {"role": "employee", "is_active": True}})
 
     role: AccountRole | None = None
     is_active: bool | None = None

@@ -1,4 +1,4 @@
-# Склад автозапчастин — лабораторні роботи 4, 5 і 6
+# Склад автозапчастин — лабораторні роботи 4, 5, 6 і 7
 
 **Лабораторна 4.** Моделі даних, міграції Alembic і межі транзакції: схему
 можна повністю відтворити однією командою `alembic upgrade head`
@@ -98,9 +98,11 @@ uvicorn app.main:app --reload    # API на http://127.0.0.1:8000
 можна `python -m alembic`; ланцюжку `&&` замість нього — дві окремі команди):
 
 ```bash
-python -m pytest -q                       # 54 тести: API, обмеження, N+1, гонка, міграції, auth, помилки Problem і v2
+python -m pytest -q                       # 71 тест: API, міграції, auth, помилки Problem/v2, OpenAPI (дрейф spec.json, приклади)
 python scripts/demo_n1.py --limit 200     # N+1: наївно ~237 запитів проти сталих 3
 python scripts/demo_race.py               # гонка: oversell наївно → 1 видача після виправлення
+python scripts/export_openapi.py          # перегенерувати spec.json після змін у main.py/schemas.py (лаб. 7)
+python scripts/openapi_tour.py            # прогін GET-операцій за spec.json із токеном (потрібні сервер + seed)
 alembic history                            # ланцюг: 0001 -> 0002 -> 0003 -> 0004 (head)
 alembic downgrade 0003_accounts_owner && alembic upgrade head       # перевірка міграції 0004 (parts.unit) на наявних рядках
 ```
@@ -139,6 +141,17 @@ alembic downgrade 0003_accounts_owner && alembic upgrade head       # перев
 503 із `Retry-After`. Кожна відповідь має заголовок `X-Request-ID`
 (генерується або echo клієнтського). Деталі — `REPORT_LAB6.md`.
 
+**Документація (лабораторна 7):** Swagger UI — `/docs`, ReDoc — `/redoc`,
+сирий JSON — `/openapi.json`; зафіксована копія — `spec.json` (тест на дрейф
+падає, якщо API змінилося без її перегенерації). Кожна операція має
+`operationId` за правилом `<група>_<дія>` (`auth_login`, `parts_list_v1`, …),
+summary/description і реальні коди відповідей зі схемою `Problem`; кожна
+вхідна схема має приклад, а ключові маршрути — набори названих прикладів.
+Зі `spec.json` генерується клієнт: сусідня папка `acceptance-lab7/` —
+чистий проєкт із згенерованим клієнтом і приймальним сценарієм варіанта
+(логін комірника → пошук за артикулом → видача зі списанням → повернення).
+Деталі — `REPORT_LAB7.md`.
+
 ## Структура
 
 ```
@@ -160,5 +173,7 @@ alembic/versions/
   0003_accounts_and_issue_owner.py  # accounts, revoked_tokens, part_issues.owner_id
   0004_add_part_unit.py             # parts.unit (обов'язкова, backfill 'шт') — сумісна зміна v1
 scripts/demo_n1.py, scripts/demo_race.py
-tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth/ролі/власник, помилки/v2 (лаб. 6)
+scripts/export_openapi.py, scripts/openapi_tour.py   # spec.json і прогін за специфікацією (лаб. 7)
+spec.json            # зафіксована OpenAPI-специфікація (21 шлях, 26 операцій; тест на дрейф)
+tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth/ролі/власник, помилки/v2, OpenAPI (лаб. 7)
 ```
