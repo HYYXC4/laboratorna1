@@ -1,4 +1,4 @@
-# Склад автозапчастин — лабораторні роботи 4, 5, 6 і 7
+# Склад автозапчастин — лабораторні роботи 4, 5, 6, 7 і 8
 
 **Лабораторна 4.** Моделі даних, міграції Alembic і межі транзакції: схему
 можна повністю відтворити однією командою `alembic upgrade head`
@@ -98,11 +98,12 @@ uvicorn app.main:app --reload    # API на http://127.0.0.1:8000
 можна `python -m alembic`; ланцюжку `&&` замість нього — дві окремі команди):
 
 ```bash
-python -m pytest -q                       # 71 тест: API, міграції, auth, помилки Problem/v2, OpenAPI (дрейф spec.json, приклади)
+python -m pytest -q                       # 97 тестів: API, міграції+alembic check, auth, Problem/v2, OpenAPI, критичний шлях (лаб. 8)
 python scripts/demo_n1.py --limit 200     # N+1: наївно ~237 запитів проти сталих 3
 python scripts/demo_race.py               # гонка: oversell наївно → 1 видача після виправлення
 python scripts/export_openapi.py          # перегенерувати spec.json після змін у main.py/schemas.py (лаб. 7)
 python scripts/openapi_tour.py            # прогін GET-операцій за spec.json із токеном (потрібні сервер + seed)
+python -m pytest -q --cov=app --cov-branch --cov-report=term-missing   # звіт покриття по гілках (лаб. 8, див. REPORT_LAB8.md)
 alembic history                            # ланцюг: 0001 -> 0002 -> 0003 -> 0004 (head)
 alembic downgrade 0003_accounts_owner && alembic upgrade head       # перевірка міграції 0004 (parts.unit) на наявних рядках
 ```
@@ -175,5 +176,5 @@ alembic/versions/
 scripts/demo_n1.py, scripts/demo_race.py
 scripts/export_openapi.py, scripts/openapi_tour.py   # spec.json і прогін за специфікацією (лаб. 7)
 spec.json            # зафіксована OpenAPI-специфікація (21 шлях, 26 операцій; тест на дрейф)
-tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth/ролі/власник, помилки/v2, OpenAPI (лаб. 7)
+tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth, помилки/v2, OpenAPI, критичний шлях/межі/cross (лаб. 8)
 ```
