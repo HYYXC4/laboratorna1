@@ -124,6 +124,7 @@ def seed(*, parts_count: int, workshops_count: int, issues_count: int, reset: bo
                 manufacturer=manufacturer,
                 condition=rng.choices(PART_CONDITIONS, weights=[70, 20, 10])[0],
                 quantity_available=stock,  # скоригуємо після генерації видач
+                unit="шт",
                 minimum_stock=rng.randint(0, 10),
                 unit_price=Decimal(rng.randint(150, 25000)) + Decimal("0.99"),
                 attributes={

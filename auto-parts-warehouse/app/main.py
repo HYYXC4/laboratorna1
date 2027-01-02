@@ -1,36 +1,39 @@
-"""HTTP API складу автозапчастин (FastAPI), лабораторні 4–5.
+"""HTTP API складу автозапчастин (FastAPI), лабораторні 4–6.
 
-Межі шарів:
-
-* ``app/repositories/*`` — тільки SQL-запити (фільтри, жадібне завантаження,
-  а для видач — умова власника в самому запиті);
-* ``app/services.py`` — бізнес-операції (атомарне списання/повернення,
-  акаунти, токени);
-* ``app/db.py:get_db`` — межа транзакції як залежність;
-* ``app/deps.py`` — ланцюг залежностей доступу: claims → user → роль.
-
-Маршрути (лабораторна 5):
-публічні — лише ``/auth/register``, ``/auth/login``, ``/auth/refresh``;
-усі робочі маршрути закриті залежністю ``get_current_user`` на рівні роутера;
-група ``/admin`` закрита на рівні роутера залежністю ``require_role("admin")``
-(номенклатура складається там); зведення — для персоналу.
-
-Усі query-параметри фільтрів відповідають окремим колонкам таблиць.
-Фільтра за ключами JSONB-колонки ``parts.attributes`` не існує навмисно.
+Лабораторна 6:
+* усі помилки — єдиний формат Problem (`application/problem+json`),
+  обробники та middleware із `X-Request-ID` зареєстровано в `app/errors.py`;
+* ресурс `Part` версіоновано: v1 (існуючі маршрути `/parts`) отримала сумісну
+  зміну — нове поле `unit`; заголовки `Deprecation`/`Sunset` оголошують план
+  виведення, після Sunset v1 відповідає 410 Gone;
+* v2 (`/v2/parts`) — несумісна зміна схеми: кількість та одиниця окремими
+  полями `quantity` і `unit` замість v1 `quantity_available`.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, FastAPI, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import get_parts_v1_deprecation_date, get_parts_v1_sunset
 from app.db import get_db
 from app.deps import get_current_claims, get_current_user, require_role
+from app.errors import (
+    ConflictError,
+    DuplicateResourceError,
+    FieldError,
+    GoneError,
+    NotFoundError,
+    RequestIdMiddleware,
+    ValidationProblemError,
+    register_error_handlers,
+)
 from app.models import ROLE_EMPLOYEE, Account, Part, PartIssue, Workshop
 from app.repositories import AccountRepository, IssueRepository, PartRepository, WorkshopRepository
 from app.schemas import (
@@ -46,6 +49,7 @@ from app.schemas import (
     PartCreate,
     PartOut,
     PartUpdate,
+    PartV2Out,
     RefreshRequest,
     RegisterRequest,
     SummaryOut,
@@ -53,29 +57,19 @@ from app.schemas import (
     WorkshopCreate,
     WorkshopOut,
 )
-from app.services import (
-    AlreadyReturnedError,
-    AuthService,
-    AuthTokenError,
-    EmailAlreadyRegisteredError,
-    InsufficientStockError,
-    InvalidCredentialsError,
-    IssueService,
-    NotFoundError,
-)
+from app.services import AuthService, IssueService
 
-app = FastAPI(title="Склад автозапчастин", version="2.0.0")
+app = FastAPI(title="Склад автозапчастин", version="3.0.0")
+app.add_middleware(RequestIdMiddleware)
+register_error_handlers(app)
 
 auth_router = APIRouter(prefix="/auth", tags=["Аутентифікація"])
-# Усі робочі маршрути — лише для автентифікованих (ланцюг залежностей).
 protected_router = APIRouter(dependencies=[Depends(get_current_user)], tags=["Дані складу"])
-# Група /admin закривається на рівні роутера: далі лише адміністратор.
 admin_router = APIRouter(
     prefix="/admin",
     tags=["Адміністрування"],
     dependencies=[Depends(require_role("admin"))],
 )
-# Зведення бачить лише персонал (комірник і адміністратор).
 staff_router = APIRouter(
     tags=["Зведення"], dependencies=[Depends(require_role(ROLE_EMPLOYEE, "admin"))]
 )
@@ -86,38 +80,65 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+# -- Версіонування ресурсу Part (лабораторна 6) --------------------------------
+
+
+def _http_date(moment: datetime) -> str:
+    return format_datetime(moment.astimezone(timezone.utc), usegmt=True)
+
+
+def _add_v1_deprecation_headers(response: Response) -> None:
+    response.headers["Deprecation"] = _http_date(get_parts_v1_deprecation_date())
+    response.headers["Sunset"] = _http_date(get_parts_v1_sunset())
+    response.headers["Link"] = '</v2/parts>; rel="successor-version"'
+
+
+def _ensure_v1_parts_active() -> None:
+    sunset = get_parts_v1_sunset()
+    if datetime.now(timezone.utc) >= sunset:
+        raise GoneError(
+            "Версію v1 ресурсу parts виведено з експлуатації. Використовуйте /v2/parts",
+            successor_version="/v2/parts",
+            sunset=_http_date(sunset),
+        )
+
+
+def _to_part_v2(part: Part) -> PartV2Out:
+    return PartV2Out(
+        id=part.id,
+        sku=part.sku,
+        name=part.name,
+        category=part.category,
+        manufacturer=part.manufacturer,
+        condition=part.condition,
+        quantity=part.quantity_available,
+        unit=part.unit,
+        minimum_stock=part.minimum_stock,
+        unit_price=part.unit_price,
+        attributes=part.attributes,
+        created_at=part.created_at,
+    )
+
+
 # -- Аутентифікація ----------------------------------------------------------
 
 
 @auth_router.post("/register", response_model=AccountOut, status_code=201)
 def register(payload: RegisterRequest, session: Session = Depends(get_db)) -> Account:
     """Публічна реєстрація: роль завжди `user` (замовник), пароль хешується."""
-    try:
-        return AuthService(session).register(
-            email=payload.email, password=payload.password, full_name=payload.full_name
-        )
-    except EmailAlreadyRegisteredError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    return AuthService(session).register(
+        email=payload.email, password=payload.password, full_name=payload.full_name
+    )
 
 
 @auth_router.post("/login", response_model=TokenPairOut)
 def login(payload: LoginRequest, session: Session = Depends(get_db)) -> dict:
-    try:
-        return AuthService(session).login(email=payload.email, password=payload.password)
-    except InvalidCredentialsError as exc:
-        raise HTTPException(
-            401, str(exc), headers={"WWW-Authenticate": "Bearer"}
-        ) from exc
+    return AuthService(session).login(email=payload.email, password=payload.password)
 
 
 @auth_router.post("/refresh", response_model=TokenPairOut)
 def refresh(payload: RefreshRequest, session: Session = Depends(get_db)) -> dict:
-    try:
-        return AuthService(session).refresh(refresh_token=payload.refresh_token)
-    except AuthTokenError as exc:
-        raise HTTPException(
-            401, str(exc), headers={"WWW-Authenticate": "Bearer"}
-        ) from exc
+    return AuthService(session).refresh(refresh_token=payload.refresh_token)
 
 
 @auth_router.post("/logout", status_code=204)
@@ -127,16 +148,11 @@ def logout(
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> Response:
-    try:
-        AuthService(session).logout(
-            user=current_user,
-            access_claims=claims,
-            refresh_token=payload.refresh_token if payload else None,
-        )
-    except AuthTokenError as exc:
-        raise HTTPException(
-            401, str(exc), headers={"WWW-Authenticate": "Bearer"}
-        ) from exc
+    AuthService(session).logout(
+        user=current_user,
+        access_claims=claims,
+        refresh_token=payload.refresh_token if payload else None,
+    )
     return Response(status_code=204)
 
 
@@ -145,11 +161,12 @@ def me(current_user: Account = Depends(get_current_user)) -> Account:
     return current_user
 
 
-# -- Деталі (номенклатура): читання — усім автентифікованим --------------------
+# -- Деталі v1: читання автентифікованим, із Deprecation/Sunset ----------------
 
 
 @protected_router.get("/parts", response_model=list[PartOut])
 def list_parts(
+    response: Response,
     category: str | None = Query(None, description="Фільтр за колонкою category"),
     manufacturer: str | None = Query(None, description="Фільтр за колонкою manufacturer"),
     condition: Literal["new", "used", "refurbished"] | None = Query(
@@ -163,6 +180,8 @@ def list_parts(
     offset: int = Query(0, ge=0),
     session: Session = Depends(get_db),
 ) -> list[Part]:
+    _ensure_v1_parts_active()
+    _add_v1_deprecation_headers(response)
     return PartRepository(session).list(
         category=category,
         manufacturer=manufacturer,
@@ -177,11 +196,51 @@ def list_parts(
 
 
 @protected_router.get("/parts/{part_id}", response_model=PartOut)
-def get_part(part_id: int, session: Session = Depends(get_db)) -> Part:
+def get_part(
+    response: Response, part_id: int, session: Session = Depends(get_db)
+) -> Part:
+    _ensure_v1_parts_active()
+    _add_v1_deprecation_headers(response)
     part = PartRepository(session).get_by_id(part_id)
     if part is None:
-        raise HTTPException(404, f"деталь id={part_id} не знайдено")
+        raise NotFoundError(resource="part", resource_id=part_id)
     return part
+
+
+# -- Деталі v2: несумісна схема (quantity і unit — окремими полями) -----------
+
+
+@protected_router.get("/v2/parts", response_model=list[PartV2Out])
+def list_parts_v2(
+    category: str | None = Query(None, description="Фільтр за колонкою category"),
+    manufacturer: str | None = Query(None, description="Фільтр за колонкою manufacturer"),
+    condition: Literal["new", "used", "refurbished"] | None = Query(None),
+    min_quantity: int | None = Query(None, description="quantity >= min_quantity"),
+    max_quantity: int | None = Query(None, description="quantity <= max_quantity"),
+    search: str | None = Query(None, description="Підрядок у sku або name"),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    session: Session = Depends(get_db),
+) -> list[PartV2Out]:
+    parts = PartRepository(session).list(
+        category=category,
+        manufacturer=manufacturer,
+        condition=condition,
+        min_quantity=min_quantity,
+        max_quantity=max_quantity,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+    return [_to_part_v2(part) for part in parts]
+
+
+@protected_router.get("/v2/parts/{part_id}", response_model=PartV2Out)
+def get_part_v2(part_id: int, session: Session = Depends(get_db)) -> PartV2Out:
+    part = PartRepository(session).get_by_id(part_id)
+    if part is None:
+        raise NotFoundError(resource="part", resource_id=part_id)
+    return _to_part_v2(part)
 
 
 # -- Цехи: читання — усім автентифікованим ------------------------------------
@@ -204,7 +263,7 @@ def list_workshops(
 def get_workshop(workshop_id: int, session: Session = Depends(get_db)) -> Workshop:
     workshop = WorkshopRepository(session).get_by_id(workshop_id)
     if workshop is None:
-        raise HTTPException(404, f"цех id={workshop_id} не знайдено")
+        raise NotFoundError(resource="workshop", resource_id=workshop_id)
     return workshop
 
 
@@ -228,8 +287,6 @@ def list_issues(
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> list[PartIssue]:
-    # Репозиторій для ролі user накладає AND owner_id = current_user.id
-    # безпосередньо в SQL; комірник/адмін бачать усі заявки.
     return IssueRepository(session).list(
         actor=current_user,
         part_id=part_id,
@@ -251,7 +308,11 @@ def get_issue(
 ) -> PartIssue:
     issue = IssueRepository(session).get_with_nested(issue_id, actor=current_user)
     if issue is None:
-        raise HTTPException(404, f"видача id={issue_id} не знайдена")
+        raise NotFoundError(
+            detail=f"видача id={issue_id} не знайдена",
+            resource="part_issue",
+            resource_id=issue_id,
+        )
     return issue
 
 
@@ -261,20 +322,14 @@ def create_issue(
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> PartIssue:
-    service = IssueService(session)
-    try:
-        issue = service.issue_part(
-            part_id=payload.part_id,
-            workshop_id=payload.workshop_id,
-            quantity=payload.quantity,
-            issued_at=payload.issued_at,
-            owner_id=payload.owner_id,
-            actor=current_user,
-        )
-    except NotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except InsufficientStockError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    issue = IssueService(session).issue_part(
+        part_id=payload.part_id,
+        workshop_id=payload.workshop_id,
+        quantity=payload.quantity,
+        issued_at=payload.issued_at,
+        owner_id=payload.owner_id,
+        actor=current_user,
+    )
     created = IssueRepository(session).get_with_nested(issue.id, actor=current_user)
     assert created is not None
     return created
@@ -287,17 +342,9 @@ def return_issue(
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> PartIssue:
-    service = IssueService(session)
-    try:
-        service.return_part(
-            issue_id=issue_id, returned_at=payload.returned_at, actor=current_user
-        )
-    except NotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except AlreadyReturnedError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+    IssueService(session).return_part(
+        issue_id=issue_id, returned_at=payload.returned_at, actor=current_user
+    )
     returned = IssueRepository(session).get_with_nested(issue_id, actor=current_user)
     assert returned is not None
     return returned
@@ -310,13 +357,9 @@ def update_issue(
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> PartIssue:
-    service = IssueService(session)
-    try:
-        service.update_issue_notes(
-            issue_id=issue_id, notes=payload.notes, actor=current_user
-        )
-    except NotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
+    IssueService(session).update_issue_notes(
+        issue_id=issue_id, notes=payload.notes, actor=current_user
+    )
     updated = IssueRepository(session).get_with_nested(issue_id, actor=current_user)
     assert updated is not None
     return updated
@@ -328,11 +371,7 @@ def delete_issue(
     current_user: Account = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> Response:
-    service = IssueService(session)
-    try:
-        service.delete_issue(issue_id=issue_id, actor=current_user)
-    except NotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
+    IssueService(session).delete_issue(issue_id=issue_id, actor=current_user)
     return Response(status_code=204)
 
 
@@ -340,41 +379,60 @@ def delete_issue(
 
 
 @admin_router.post("/parts", response_model=PartOut, status_code=201)
-def create_part(payload: PartCreate, session: Session = Depends(get_db)) -> Part:
-    """Редагування номенклатури — лише адміністратор."""
+def create_part(
+    payload: PartCreate, response: Response, session: Session = Depends(get_db)
+) -> Part:
+    _add_v1_deprecation_headers(response)
     part = Part(**payload.model_dump())
     try:
         return PartRepository(session).create(part)
     except IntegrityError as exc:
-        raise HTTPException(409, "Порушено обмеження: sku має бути унікальним") from exc
+        raise DuplicateResourceError(
+            "Порушено обмеження: sku має бути унікальним",
+            resource="part",
+            field="sku",
+            value=payload.sku,
+        ) from exc
 
 
 @admin_router.patch("/parts/{part_id}", response_model=PartOut)
 def update_part(
-    part_id: int, payload: PartUpdate, session: Session = Depends(get_db)
+    part_id: int,
+    payload: PartUpdate,
+    response: Response,
+    session: Session = Depends(get_db),
 ) -> Part:
+    _add_v1_deprecation_headers(response)
     part = PartRepository(session).get_by_id(part_id)
     if part is None:
-        raise HTTPException(404, f"деталь id={part_id} не знайдено")
+        raise NotFoundError(resource="part", resource_id=part_id)
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(part, field, value)
     try:
         session.flush()
     except IntegrityError as exc:
-        raise HTTPException(409, "Порушено обмеження цілісності даних") from exc
+        raise ConflictError(
+            "Порушено обмеження цілісності даних", resource="part", resource_id=part_id
+        ) from exc
     return part
 
 
 @admin_router.delete("/parts/{part_id}", status_code=204)
-def delete_part(part_id: int, session: Session = Depends(get_db)) -> Response:
+def delete_part(
+    part_id: int, response: Response, session: Session = Depends(get_db)
+) -> Response:
+    _add_v1_deprecation_headers(response)
     part = PartRepository(session).get_by_id(part_id)
     if part is None:
-        raise HTTPException(404, f"деталь id={part_id} не знайдено")
+        raise NotFoundError(resource="part", resource_id=part_id)
     try:
         PartRepository(session).delete(part)
     except IntegrityError as exc:
-        raise HTTPException(
-            409, "Деталь не можна видалити: на неї є видачі (RESTRICT)"
+        raise ConflictError(
+            "Деталь не можна видалити: на неї є видачі (RESTRICT)",
+            resource="part",
+            resource_id=part_id,
+            reason="has_issues",
         ) from exc
     return Response(status_code=204)
 
@@ -387,7 +445,12 @@ def create_workshop(
     try:
         return WorkshopRepository(session).create(workshop)
     except IntegrityError as exc:
-        raise HTTPException(409, "Порушено обмеження: code має бути унікальним") from exc
+        raise DuplicateResourceError(
+            "Порушено обмеження: code має бути унікальним",
+            resource="workshop",
+            field="code",
+            value=payload.code,
+        ) from exc
 
 
 @admin_router.get("/users", response_model=list[AccountOut])
@@ -408,16 +471,12 @@ def list_users(
 
 @admin_router.post("/users", response_model=AccountOut, status_code=201)
 def create_user(payload: AccountCreateRequest, session: Session = Depends(get_db)) -> Account:
-    """Адміністратор може створити акаунт із будь-якою роллю."""
-    try:
-        return AuthService(session).register(
-            email=payload.email,
-            password=payload.password,
-            full_name=payload.full_name,
-            role=payload.role,
-        )
-    except EmailAlreadyRegisteredError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    return AuthService(session).register(
+        email=payload.email,
+        password=payload.password,
+        full_name=payload.full_name,
+        role=payload.role,
+    )
 
 
 @admin_router.patch("/users/{user_id}", response_model=AccountOut)
@@ -429,16 +488,26 @@ def update_user(
 ) -> Account:
     account = AccountRepository(session).get_by_id(user_id)
     if account is None:
-        raise HTTPException(404, f"акаунт id={user_id} не знайдено")
+        raise NotFoundError(resource="account", resource_id=user_id)
     changes = payload.model_dump(exclude_unset=True)
     if user_id == current_user.id and changes.get("is_active") is False:
-        raise HTTPException(422, "Не можна деактивувати власний акаунт")
+        raise ValidationProblemError(
+            errors=[
+                FieldError(
+                    field="is_active",
+                    message="Не можна деактивувати власний акаунт",
+                    code="cannot_deactivate_self",
+                )
+            ]
+        )
     for field, value in changes.items():
         setattr(account, field, value)
     try:
         session.flush()
     except IntegrityError as exc:
-        raise HTTPException(409, "Порушено обмеження цілісності даних") from exc
+        raise ConflictError(
+            "Порушено обмеження цілісності даних", resource="account", resource_id=user_id
+        ) from exc
     return account
 
 

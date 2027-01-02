@@ -1,4 +1,4 @@
-# Склад автозапчастин — лабораторні роботи 4 і 5
+# Склад автозапчастин — лабораторні роботи 4, 5 і 6
 
 **Лабораторна 4.** Моделі даних, міграції Alembic і межі транзакції: схему
 можна повністю відтворити однією командою `alembic upgrade head`
@@ -98,11 +98,11 @@ uvicorn app.main:app --reload    # API на http://127.0.0.1:8000
 можна `python -m alembic`; ланцюжку `&&` замість нього — дві окремі команди):
 
 ```bash
-python -m pytest -q                       # 33 тести: API, обмеження, N+1, гонка, міграції, auth і доступ
+python -m pytest -q                       # 54 тести: API, обмеження, N+1, гонка, міграції, auth, помилки Problem і v2
 python scripts/demo_n1.py --limit 200     # N+1: наївно ~237 запитів проти сталих 3
 python scripts/demo_race.py               # гонка: oversell наївно → 1 видача після виправлення
-alembic history                            # ланцюг: 0001 -> 0002 -> 0003 (head)
-alembic downgrade 0002_add_part_condition && alembic upgrade head   # перевірка міграції 0003 на наявних рядках
+alembic history                            # ланцюг: 0001 -> 0002 -> 0003 -> 0004 (head)
+alembic downgrade 0003_accounts_owner && alembic upgrade head       # перевірка міграції 0004 (parts.unit) на наявних рядках
 ```
 
 ## API
@@ -117,7 +117,8 @@ alembic downgrade 0002_add_part_condition && alembic upgrade head   # перев
 | `POST /auth/refresh` | refresh-токен | ротація: стара пара відкликається |
 | `POST /auth/logout` | автентифікований | відкликає токени (204) |
 | `GET /auth/me` | автентифікований | «хто я» |
-| `GET /parts`, `GET /parts/{id}` | будь-яка роль | каталог деталей (фільтри за колонками) |
+| `GET /parts`, `GET /parts/{id}` | будь-яка роль | каталог деталей v1 (сумісно додано `unit`); заголовки `Deprecation`/`Sunset`, після Sunset — 410 |
+| `GET /v2/parts`, `GET /v2/parts/{id}` | будь-яка роль | каталог v2: `quantity` та `unit` окремими полями (несумісна схема) |
 | `GET /workshops`, `GET /workshops/{id}` | будь-яка роль | довідник цехів |
 | `GET /issues` | замовник — лише свої (`owner_id = я`), персонал — усі | заявки з вкладеними деталлю та цехом |
 | `GET /issues/{id}`, `PATCH /issues/{id}`, `DELETE /issues/{id}`, `POST /issues/{id}/return` | власник або персонал; чужа заявка → 404 | читання/зміна/видалення/повернення |
@@ -130,6 +131,14 @@ alembic downgrade 0002_add_part_condition && alembic upgrade head   # перев
 Фільтрів за ключами JSONB-колонки `parts.attributes` не існує: кожен
 параметр відповідає окремій колонці (див. звіт лабораторної 4).
 
+**Помилки (лабораторна 6):** усі — один формат Problem
+(`application/problem+json`: `type`, `title`, `status`, `detail`,
+`instance`, `request_id`; для 422 — `errors[]`, для 409 — видоспецифічні
+поля). Каталог: 422 validation, 409 conflict (`insufficient-stock` /
+`issue-already-completed` / `duplicate-resource`), 404, 401, 403, 410,
+503 із `Retry-After`. Кожна відповідь має заголовок `X-Request-ID`
+(генерується або echo клієнтського). Деталі — `REPORT_LAB6.md`.
+
 ## Структура
 
 ```
@@ -137,6 +146,8 @@ app/
   models.py          # SQLAlchemy 2.0: Part, Workshop, PartIssue, Account, RevokedToken
   security.py        # PBKDF2-хешування паролів і JWT (access/refresh, PyJWT)
   deps.py            # get_current_claims -> get_current_user -> require_role(...)
+  errors.py          # лабораторна 6: Problem-каталог, фабрика problem(), ієрархія винятків,
+                     #   4 обробники, RequestIdMiddleware (X-Request-ID)
   db.py              # get_db — межа транзакції як залежність (коміт/відкат)
   repositories/      # Part/Workshop/Issue/Account: запити, умова власника в SQL, без commit
   services.py        # IssueService (атомарність) і AuthService (токени, ротація, logout)
@@ -147,6 +158,7 @@ alembic/versions/
   0001_initial_schema.py            # три таблиці + індекс + JSONB
   0002_add_part_condition.py        # NOT NULL-колонка на непорожній таблиці (backfill)
   0003_accounts_and_issue_owner.py  # accounts, revoked_tokens, part_issues.owner_id
+  0004_add_part_unit.py             # parts.unit (обов'язкова, backfill 'шт') — сумісна зміна v1
 scripts/demo_n1.py, scripts/demo_race.py
-tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth/ролі/власник
+tests/               # pytest: API, обмеження, N+1, гонка, міграції, auth/ролі/власник, помилки/v2 (лаб. 6)
 ```

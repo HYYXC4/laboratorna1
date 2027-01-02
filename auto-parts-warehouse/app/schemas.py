@@ -8,10 +8,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models import ACCOUNT_ROLES, PART_CONDITIONS
+from app.models import ACCOUNT_ROLES, PART_CONDITIONS, PART_UNITS
 
 Condition = Literal["new", "used", "refurbished"]
 AccountRole = Literal["user", "employee", "admin"]
+PartUnit = Literal["шт", "кг", "л", "м", "компл"]
 
 
 class PartCreate(BaseModel):
@@ -21,6 +22,7 @@ class PartCreate(BaseModel):
     manufacturer: str = Field(min_length=1, max_length=150)
     condition: Condition = "new"
     quantity_available: int = Field(default=0, ge=0)
+    unit: PartUnit = "шт"
     minimum_stock: int = Field(default=0, ge=0)
     unit_price: Decimal | None = Field(default=None, ge=0)
     attributes: dict[str, Any] = Field(default_factory=dict)
@@ -34,12 +36,16 @@ class PartUpdate(BaseModel):
     manufacturer: str | None = Field(default=None, min_length=1, max_length=150)
     condition: Condition | None = None
     quantity_available: int | None = Field(default=None, ge=0)
+    unit: PartUnit | None = None
     minimum_stock: int | None = Field(default=None, ge=0)
     unit_price: Decimal | None = Field(default=None, ge=0)
     attributes: dict[str, Any] | None = None
 
 
 class PartOut(BaseModel):
+    """v1 деталі. Поле `unit` (лабораторна 6) — сумісне розширення:
+    старі клієнти його ігнорують, усі давні поля лишаються на місці."""
+
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -49,6 +55,28 @@ class PartOut(BaseModel):
     manufacturer: str
     condition: str
     quantity_available: int
+    unit: str
+    minimum_stock: int
+    unit_price: Decimal | None
+    attributes: dict[str, Any]
+    created_at: datetime
+
+
+class PartV2Out(BaseModel):
+    """v2 деталі (лабораторна 6): несумісна зміна схеми.
+
+    Замість v1-поля `quantity_available: int` кількість і одиниця
+    віддаються **окремими полями** `quantity` та `unit`.
+    """
+
+    id: int
+    sku: str
+    name: str
+    category: str
+    manufacturer: str
+    condition: str
+    quantity: int
+    unit: str
     minimum_stock: int
     unit_price: Decimal | None
     attributes: dict[str, Any]
@@ -66,6 +94,7 @@ class PartBrief(BaseModel):
     category: str
     manufacturer: str
     condition: str
+    unit: str
 
 
 class WorkshopCreate(BaseModel):
@@ -207,3 +236,4 @@ class AccountUpdateRequest(BaseModel):
 # Перевірки, що Literal і CHECK у БД не розійдуться при майбутніх правках.
 assert set(PART_CONDITIONS) == set(Condition.__args__)  # type: ignore[attr-defined]
 assert set(ACCOUNT_ROLES) == set(AccountRole.__args__)  # type: ignore[attr-defined]
+assert set(PART_UNITS) == set(PartUnit.__args__)  # type: ignore[attr-defined]

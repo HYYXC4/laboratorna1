@@ -1,9 +1,9 @@
-"""Сервісний шар: бізнес-операції над лічильником доступних одиниць
-і (лабораторна 5) акаунти, токени та перевірка власника.
+"""Сервісний шар: бізнес-операції над лічильником доступних одиниць,
+акаунти та токени (лабораторні 5–6).
 
-Про гонку на лічильнику (лабораторна 4) — див. `IssueService.issue_part`:
-списання виконується одним атомарним UPDATE з умовою в стейтменті, без
-читання лічильника в Python.
+Помилки сервісу — доменні винятки з `app/errors.py` (єдиний формат Problem):
+недостатній залишок і операція за виконаною заявкою — різні види 409
+із власними полями; відсутні/чужі об'єкти — 404 без розкриття існування.
 """
 
 from __future__ import annotations
@@ -15,6 +15,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import get_access_token_expire_minutes
+from app.errors import (
+    DuplicateResourceError,
+    FieldError,
+    InsufficientStockError,
+    IssueAlreadyCompletedError,
+    NotFoundError,
+    UnauthorizedError,
+    ValidationProblemError,
+)
 from app.models import ROLE_USER, Account, Part, PartIssue, Workshop
 from app.repositories.accounts import AccountRepository
 from app.repositories.issues import with_owner_scope
@@ -26,29 +35,23 @@ from app.security import (
     verify_password,
 )
 
+# Сумісні синоніми назв із попередніх лабораторних.
+AlreadyReturnedError = IssueAlreadyCompletedError
+EmailAlreadyRegisteredError = DuplicateResourceError
+InvalidCredentialsError = UnauthorizedError
+AuthTokenError = UnauthorizedError
 
-class NotFoundError(Exception):
-    """Сутність за вказаним id не існує (або не належить актору)."""
-
-
-class InsufficientStockError(Exception):
-    """На складі менше одиниць, ніж запитується у видачі."""
-
-
-class AlreadyReturnedError(Exception):
-    """Видача вже завершена поверненням."""
-
-
-class EmailAlreadyRegisteredError(Exception):
-    """Акаунт із таким email уже існує."""
-
-
-class InvalidCredentialsError(Exception):
-    """Неправильний email або пароль (єдине повідомлення без підказок)."""
-
-
-class AuthTokenError(Exception):
-    """Токен недійсний, прострочений або відкликаний."""
+__all__ = [
+    "NotFoundError",
+    "InsufficientStockError",
+    "AlreadyReturnedError",
+    "IssueAlreadyCompletedError",
+    "EmailAlreadyRegisteredError",
+    "InvalidCredentialsError",
+    "AuthTokenError",
+    "IssueService",
+    "AuthService",
+]
 
 
 def _utcnow() -> datetime:
@@ -63,10 +66,9 @@ class IssueService:
     """Операції видачі/повернення. Транзакцію не комітить — це робить
     залежність ``get_db`` (межа транзакції) або ``session_scope``.
 
-    ``actor`` — акаунт, що виконує операцію (лабораторна 5). Для замовника
-    (роль ``user``) умова ``owner_id = actor.id`` потрапляє в кожен запит
-    (див. ``with_owner_scope``); чужа видача тоді просто «не знайдена».
-    ``actor=None`` — довірений внутрішній виклик (скрипти демо, тести).
+    ``actor`` — акаунт, що виконує операцію. Для замовника (роль ``user``)
+    умова ``owner_id = actor.id`` потрапляє в кожен запит (див.
+    ``with_owner_scope``). ``actor=None`` — довірений внутрішній виклик.
     """
 
     def __init__(self, session: Session) -> None:
@@ -83,10 +85,16 @@ class IssueService:
         actor: Account | None = None,
     ) -> PartIssue:
         if quantity <= 0:
-            raise ValueError("quantity має бути більшою за нуль")
+            raise ValidationProblemError(
+                errors=[
+                    FieldError(
+                        field="quantity",
+                        message="Кількість має бути більшою за нуль",
+                        code="greater_than_zero",
+                    )
+                ]
+            )
 
-        # Власник заявки: замовник завжди сам собі власник; персонал може
-        # призначити власника явно або створити заявку на себе.
         if actor is not None and actor.role == ROLE_USER:
             resolved_owner_id: int | None = actor.id
         elif owner_id is not None:
@@ -96,16 +104,15 @@ class IssueService:
         else:
             resolved_owner_id = None
 
-        # Перевірки існування — не читання лічильника, гонки тут немає.
         if self._session.scalar(select(Workshop.id).where(Workshop.id == workshop_id)) is None:
-            raise NotFoundError(f"цех id={workshop_id} не знайдено")
+            raise NotFoundError(resource="workshop", resource_id=workshop_id)
         if self._session.scalar(select(Part.id).where(Part.id == part_id)) is None:
-            raise NotFoundError(f"деталь id={part_id} не знайдено")
+            raise NotFoundError(resource="part", resource_id=part_id)
         if resolved_owner_id is not None and (
             self._session.scalar(select(Account.id).where(Account.id == resolved_owner_id))
             is None
         ):
-            raise NotFoundError(f"акаунт id={resolved_owner_id} не знайдено")
+            raise NotFoundError(resource="account", resource_id=resolved_owner_id)
 
         # Атомарне списання: умова «вистачає запасу» перевіряється БД
         # у тому самому стейтменті, що й списання, — гонці немає де вклинитись.
@@ -116,8 +123,13 @@ class IssueService:
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
+            available = self._session.scalar(
+                select(Part.quantity_available).where(Part.id == part_id)
+            )
             raise InsufficientStockError(
-                f"недостатньо одиниць деталі id={part_id}: запитується {quantity}"
+                part_id=part_id,
+                requested_quantity=quantity,
+                available_quantity=available,
             )
 
         issue = PartIssue(
@@ -137,21 +149,37 @@ class IssueService:
         returned_at = returned_at or _utcnow()
 
         stmt = select(
-            PartIssue.part_id, PartIssue.quantity, PartIssue.issued_at, PartIssue.returned_at
+            PartIssue.part_id,
+            PartIssue.quantity,
+            PartIssue.issued_at,
+            PartIssue.returned_at,
+            PartIssue.owner_id,
         ).where(PartIssue.id == issue_id)
         stmt = with_owner_scope(stmt, actor)
         row = self._session.execute(stmt).first()
         if row is None:
-            raise NotFoundError(f"видача id={issue_id} не знайдена")
-        part_id, quantity, issued_at, existing_returned_at = row
+            raise NotFoundError(
+                detail=f"видача id={issue_id} не знайдена",
+                resource="part_issue",
+                resource_id=issue_id,
+            )
+        part_id, quantity, issued_at, existing_returned_at, owner_id = row
         if existing_returned_at is not None:
-            raise AlreadyReturnedError(f"видача id={issue_id} вже повернена")
+            raise IssueAlreadyCompletedError(
+                issue_id=issue_id, returned_at=existing_returned_at, owner_id=owner_id
+            )
         if returned_at.replace(tzinfo=None) < issued_at.replace(tzinfo=None):
-            raise ValueError("returned_at не може бути раніше за issued_at")
+            raise ValidationProblemError(
+                errors=[
+                    FieldError(
+                        field="returned_at",
+                        message="Дата повернення не може бути раніше за дату видачі",
+                        code="returned_before_issued",
+                    )
+                ]
+            )
 
-        # Атомарно переводимо видачу в стан «повернуто»: WHERE returned_at IS NULL
-        # гарантує, що два паралельні повернення однієї видачі не нарахують
-        # запас двічі; умова власника — для ролі user.
+        # Атомарний перехід у «повернуто»: WHERE returned_at IS NULL (+ власник)
         update_stmt = update(PartIssue).where(
             PartIssue.id == issue_id, PartIssue.returned_at.is_(None)
         )
@@ -162,8 +190,7 @@ class IssueService:
             )
         )
         if result.rowcount != 1:
-            # per-owner запит програв гонку або видачу щойно повернули
-            raise AlreadyReturnedError(f"видача id={issue_id} вже повернена")
+            raise IssueAlreadyCompletedError(issue_id=issue_id, owner_id=owner_id)
 
         self._session.execute(
             update(Part)
@@ -174,20 +201,23 @@ class IssueService:
         self._session.flush()
         self._session.expire_all()
         issue = self._session.get(PartIssue, issue_id)
-        assert issue is not None  # щойно оновили цей рядок у тій самій транзакції
+        assert issue is not None
         return issue
 
     def update_issue_notes(
         self, *, issue_id: int, notes: str | None, actor: Account | None = None
     ) -> PartIssue:
-        """Зміна примітки заявки; для замовника умова власника — в UPDATE."""
         stmt = update(PartIssue).where(PartIssue.id == issue_id)
         stmt = with_owner_scope(stmt, actor)
         result = self._session.execute(
             stmt.values(notes=notes).execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
-            raise NotFoundError(f"видача id={issue_id} не знайдена")
+            raise NotFoundError(
+                detail=f"видача id={issue_id} не знайдена",
+                resource="part_issue",
+                resource_id=issue_id,
+            )
         self._session.flush()
         self._session.expire_all()
         issue = self._session.get(PartIssue, issue_id)
@@ -203,7 +233,11 @@ class IssueService:
         stmt = with_owner_scope(stmt, actor)
         row = self._session.execute(stmt).first()
         if row is None:
-            raise NotFoundError(f"видача id={issue_id} не знайдена")
+            raise NotFoundError(
+                detail=f"видача id={issue_id} не знайдена",
+                resource="part_issue",
+                resource_id=issue_id,
+            )
         part_id, quantity, returned_at = row
 
         delete_stmt = delete(PartIssue).where(PartIssue.id == issue_id)
@@ -212,7 +246,11 @@ class IssueService:
             delete_stmt.execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
-            raise NotFoundError(f"видача id={issue_id} не знайдена")
+            raise NotFoundError(
+                detail=f"видача id={issue_id} не знайдена",
+                resource="part_issue",
+                resource_id=issue_id,
+            )
 
         if returned_at is None:
             self._session.execute(
@@ -225,7 +263,7 @@ class IssueService:
 
 
 class AuthService:
-    """Реєстрація, вхід, оновлення та відкликання токенів (лабораторна 5)."""
+    """Реєстрація, вхід, оновлення та відкликання токенів."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -241,7 +279,12 @@ class AuthService:
     ) -> Account:
         normalized = email.strip().lower()
         if self._accounts.get_by_email(normalized) is not None:
-            raise EmailAlreadyRegisteredError("Акаунт із таким email уже існує")
+            raise DuplicateResourceError(
+                "Акаунт із таким email уже існує",
+                resource="account",
+                field="email",
+                value=normalized,
+            )
         account = Account(
             email=normalized,
             full_name=full_name,
@@ -250,8 +293,13 @@ class AuthService:
         )
         try:
             return self._accounts.create(account)
-        except IntegrityError as exc:  # гонка двох реєстрацій одного email
-            raise EmailAlreadyRegisteredError("Акаунт із таким email уже існує") from exc
+        except IntegrityError as exc:
+            raise DuplicateResourceError(
+                "Акаунт із таким email уже існує",
+                resource="account",
+                field="email",
+                value=normalized,
+            ) from exc
 
     def authenticate(self, *, email: str, password: str) -> Account:
         account = self._accounts.get_by_email(email.strip().lower())
@@ -260,7 +308,7 @@ class AuthService:
             or not account.is_active
             or not verify_password(password, account.password_hash)
         ):
-            raise InvalidCredentialsError("Неправильний email або пароль")
+            raise UnauthorizedError("Неправильний email або пароль")
         return account
 
     def _token_pair(self, user: Account) -> dict:
@@ -281,12 +329,12 @@ class AuthService:
         try:
             claims = decode_token(refresh_token, expected_type="refresh")
         except InvalidTokenError as exc:
-            raise AuthTokenError("Недійсний refresh-токен") from exc
+            raise UnauthorizedError("Недійсний refresh-токен") from exc
         if self._accounts.is_token_revoked(claims["jti"]):
-            raise AuthTokenError("Refresh-токен відкликано")
+            raise UnauthorizedError("Refresh-токен відкликано")
         user = self._accounts.get_by_id(int(claims["sub"]))
         if user is None or not user.is_active:
-            raise AuthTokenError("Обліковий запис не існує або неактивний")
+            raise UnauthorizedError("Обліковий запис не існує або неактивний")
         self._accounts.revoke_token(
             jti=claims["jti"],
             token_type="refresh",
@@ -302,7 +350,6 @@ class AuthService:
         access_claims: dict,
         refresh_token: str | None = None,
     ) -> None:
-        """Відкликає поточний access і, якщо передано, refresh-токен."""
         self._accounts.revoke_token(
             jti=access_claims["jti"],
             token_type="access",
@@ -313,9 +360,9 @@ class AuthService:
             try:
                 claims = decode_token(refresh_token, expected_type="refresh")
             except InvalidTokenError as exc:
-                raise AuthTokenError("Недійсний refresh-токен") from exc
+                raise UnauthorizedError("Недійсний refresh-токен") from exc
             if int(claims["sub"]) != user.id:
-                raise AuthTokenError("Refresh-токен належить іншому користувачу")
+                raise UnauthorizedError("Refresh-токен належить іншому користувачу")
             self._accounts.revoke_token(
                 jti=claims["jti"],
                 token_type="refresh",

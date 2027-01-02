@@ -46,6 +46,9 @@ JSONBType = sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "pos
 #: як обов'язкова (NOT NULL) — див. alembic/versions/0002_*.
 PART_CONDITIONS = ("new", "used", "refurbished")
 
+#: Одиниці виміру деталі (лабораторна 6, міграція 0004).
+PART_UNITS = ("шт", "кг", "л", "м", "компл")
+
 #: Ролі акаунтів (лабораторна 5): замовник / комірник / адміністратор.
 ROLE_USER = "user"
 ROLE_EMPLOYEE = "employee"
@@ -140,6 +143,10 @@ class Part(Base):
             "unit_price IS NULL OR unit_price >= 0",
             name="ck_parts_unit_price_non_negative",
         ),
+        sa.CheckConstraint(
+            "unit IN ('шт', 'кг', 'л', 'м', 'компл')",
+            name="ck_parts_unit_valid",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -153,6 +160,11 @@ class Part(Base):
     )
     quantity_available: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default="0"
+    )
+    # Одиниця виміру (лабораторна 6): у v1 — сумісне додавання поля `unit`,
+    # у v2 кількість та одиниця віддаються окремими полями.
+    unit: Mapped[str] = mapped_column(
+        sa.String(20), nullable=False, default="шт", server_default="шт"
     )
     minimum_stock: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default="0"
