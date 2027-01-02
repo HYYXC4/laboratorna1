@@ -7,12 +7,16 @@ from fastapi import Depends, Header, HTTPException, Query, Request
 
 from app.core.config import Settings
 from app.repos.delivery import InMemoryDeliveryRepository
+from app.repos.issue import InMemoryIssueRepository
 from app.repos.part import InMemoryPartRepository
 from app.repos.store import Store, UserRecord
 from app.repos.supplier import InMemorySupplierRepository
+from app.repos.workshop import InMemoryWorkshopRepository
 from app.services.delivery import DeliveryService
+from app.services.issue import IssueService
 from app.services.part import PartService
 from app.services.supplier import SupplierService
+from app.services.workshop import WorkshopService
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -66,7 +70,23 @@ Page = Annotated[Pagination, Depends(pagination)]
 
 
 async def part_service(store: StoreDep) -> PartService:
-    return PartService(InMemoryPartRepository(store), InMemoryDeliveryRepository(store))
+    return PartService(
+        InMemoryPartRepository(store),
+        InMemoryDeliveryRepository(store),
+        InMemoryIssueRepository(store),
+    )
+
+
+async def workshop_service(store: StoreDep) -> WorkshopService:
+    return WorkshopService(InMemoryWorkshopRepository(store), InMemoryIssueRepository(store))
+
+
+async def issue_service(store: StoreDep) -> IssueService:
+    return IssueService(
+        InMemoryIssueRepository(store),
+        InMemoryPartRepository(store),
+        InMemoryWorkshopRepository(store),
+    )
 
 
 async def supplier_service(store: StoreDep) -> SupplierService:
@@ -84,4 +104,6 @@ async def delivery_service(store: StoreDep) -> DeliveryService:
 Parts = Annotated[PartService, Depends(part_service)]
 Suppliers = Annotated[SupplierService, Depends(supplier_service)]
 Deliveries = Annotated[DeliveryService, Depends(delivery_service)]
+Workshops = Annotated[WorkshopService, Depends(workshop_service)]
+Issues = Annotated[IssueService, Depends(issue_service)]
 AppSettings = Annotated[Settings, Depends(get_settings)]

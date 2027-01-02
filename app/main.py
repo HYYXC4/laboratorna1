@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request, Response
 
-from app.api import delivery, part, supplier, system
+from app.api import delivery, issue, part, supplier, system, workshop
 from app.core.config import Settings
 from app.core.watchdog import watchdog
 from app.repos.store import Store
@@ -38,7 +38,7 @@ def create_app() -> FastAPI:
         return response
 
     app.include_router(system.router)
-    for router in (part.router, part.admin_router, supplier.router, delivery.router):
+    for router in (part.router, part.admin_router, supplier.router, delivery.router, workshop.router, issue.router):
         app.include_router(router, prefix="/api/v1")
     return app
 

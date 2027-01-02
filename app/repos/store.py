@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 
 
 @dataclass
@@ -33,6 +33,25 @@ class DeliveryRecord:
 
 
 @dataclass
+class WorkshopRecord:
+    id: int
+    name: str
+    phone: str
+
+
+@dataclass
+class IssueRecord:
+    id: int
+    part_id: int
+    workshop_id: int
+    quantity: int
+    due_date: date
+    status: str
+    issued_at: datetime
+    created_by: str
+
+
+@dataclass
 class UserRecord:
     login: str
     role: str
@@ -52,6 +71,10 @@ class Store:
     suppliers: dict[int, SupplierRecord] = field(default_factory=dict)
     deliveries: dict[int, DeliveryRecord] = field(default_factory=dict)
     users: dict[str, UserRecord] = field(default_factory=_default_users)
+    workshops: dict[int, WorkshopRecord] = field(default_factory=dict)
+    issues: dict[int, IssueRecord] = field(default_factory=dict)
+    # (користувач, Idempotency-Key) -> (id видачі, тіло запиту); ключ унікальний
+    idempotency: dict[tuple[str, str], tuple[int, dict]] = field(default_factory=dict)
     last_id: int = 0
 
     def next_id(self) -> int:
@@ -62,3 +85,6 @@ class Store:
         self.parts.clear()
         self.suppliers.clear()
         self.deliveries.clear()
+        self.workshops.clear()
+        self.issues.clear()
+        self.idempotency.clear()

@@ -16,19 +16,19 @@ async def health() -> Health:
     return Health(status="ok")
 
 
-@router.get("/sync")
+@router.get("/sync", include_in_schema=False)
 async def slow_sync(settings: AppSettings) -> Waited:
     time.sleep(settings.wait_seconds)  # навмисно блокує цикл подій
     return Waited(waited=settings.wait_seconds)
 
 
-@router.get("/async")
+@router.get("/async", include_in_schema=False)
 async def slow_async(settings: AppSettings) -> Waited:
     await asyncio.sleep(settings.wait_seconds)
     return Waited(waited=settings.wait_seconds)
 
 
-@router.get("/hash")
+@router.get("/hash", include_in_schema=False)
 async def make_hash(
     response: Response, settings: AppSettings, text: str = Query("lab01", max_length=100)
 ) -> Digest:

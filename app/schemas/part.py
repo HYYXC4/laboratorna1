@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -39,6 +39,11 @@ class PartCreate(PartBase):
     quantity: Stock = 0
 
 
+class PartReplace(PartBase):
+    # PUT: ресурс замінюється цілком, залишок змінюють лише постачання та видачі
+    model_config = ConfigDict(extra="forbid")
+
+
 class PartUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -69,3 +74,16 @@ class PartPublic(PartBase):
 
     id: int
     quantity: Stock
+
+
+class PartQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    q: str | None = Field(None, max_length=100)
+    min_price: float | None = Field(None, ge=0, le=1_000_000)
+    max_price: float | None = Field(None, ge=0, le=1_000_000)
+    in_stock: bool | None = None
+    # білий список сортувань
+    sort: Literal["name", "-name", "price", "-price", "quantity", "-quantity"] = "name"
+    limit: int = Field(20, ge=1, le=100)
+    offset: int = Field(0, ge=0, le=100_000)

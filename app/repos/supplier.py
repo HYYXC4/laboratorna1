@@ -5,6 +5,7 @@ from app.repos.store import Store, SupplierRecord
 
 class SupplierRepository(Protocol):
     def all(self, limit: int, offset: int) -> list[SupplierRecord]: ...
+    def count(self) -> int: ...
     def get(self, supplier_id: int) -> SupplierRecord | None: ...
     def add(self, values: dict[str, Any]) -> SupplierRecord: ...
 
@@ -12,6 +13,9 @@ class SupplierRepository(Protocol):
 class InMemorySupplierRepository:
     def __init__(self, store: Store) -> None:
         self.store = store
+
+    def count(self) -> int:
+        return len(self.store.suppliers)
 
     def all(self, limit: int, offset: int) -> list[SupplierRecord]:
         return list(self.store.suppliers.values())[offset : offset + limit]

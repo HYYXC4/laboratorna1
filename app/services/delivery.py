@@ -19,8 +19,11 @@ class DeliveryService:
         self.parts = parts
         self.suppliers = suppliers
 
-    def list(self, limit: int, offset: int) -> list[DeliveryRecord]:
-        return self.deliveries.all(limit, offset)
+    def search(self, limit: int, offset: int) -> tuple[list[DeliveryRecord], int]:
+        return self.deliveries.all(limit, offset), self.deliveries.count()
+
+    def get(self, delivery_id: int) -> DeliveryRecord | None:
+        return self.deliveries.get(delivery_id)
 
     def create(self, data: DeliveryCreate) -> DeliveryRecord:
         part = self.parts.get(data.part_id)

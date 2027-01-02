@@ -6,6 +6,8 @@ FORBIDDEN = {
     "api/part.py": ("sqlalchemy", "app.repos"),
     "api/supplier.py": ("sqlalchemy", "app.repos"),
     "api/delivery.py": ("sqlalchemy", "app.repos"),
+    "api/workshop.py": ("sqlalchemy", "app.repos"),
+    "api/issue.py": ("sqlalchemy", "app.repos"),
     "api/system.py": ("sqlalchemy", "app.repos"),
     "api/deps.py": ("sqlalchemy",),
     "services": ("fastapi", "starlette", "app.api"),

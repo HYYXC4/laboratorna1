@@ -1,0 +1,13 @@
+GET    /health
+GET    /sync
+GET    /async
+GET    /hash
+GET    /api/v1/parts
+POST   /api/v1/parts
+GET    /api/v1/parts/{part_id}
+PATCH  /api/v1/parts/{part_id}
+DELETE /api/v1/parts/{part_id}
+GET    /api/v1/suppliers
+POST   /api/v1/suppliers
+GET    /api/v1/deliveries
+POST   /api/v1/deliveries
